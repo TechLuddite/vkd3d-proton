@@ -302,6 +302,7 @@ decl_test(test_discard_resource);
 decl_test(test_clock_calibration);
 decl_test(test_open_heap_from_address);
 decl_test(test_get_cached_blob);
+decl_test(test_static_sampler_cached_blob);
 decl_test(test_pipeline_library);
 decl_test(test_buffers_oob_behavior_dxbc);
 decl_test(test_buffers_oob_behavior_dxil);
