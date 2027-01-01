@@ -972,3 +972,316 @@ void test_query_heap_cpu_resolve_occlusion(void)
     ID3D12Device15_Release(device15);
     destroy_test_context(&context);
 }
+
+void test_query_resolve_sync(void)
+{
+    static const DWORD cs_code_dxbc[] =
+    {
+        /* RWStructuredBuffer<float4> RW : register(u0);
+         * StructuredBuffer<uint> WorkList : register(t0);
+         * StructuredBuffer<float4> RO : register(t1);
+         * cbuffer Constants : register(b0) { uint count; };
+         * [numthreads(256, 1, 1)]
+         * void main(uint id : SV_GroupIndex)
+         * {
+         *     RW[id] = 0.0.xxxx;
+         *     for (uint iter = 0; iter < count; iter++)
+         *     {
+         *         uint increment_offset = WorkList[256 * iter + id];
+         *         DeviceMemoryBarrierWithGroupSync();
+         *         if (increment_offset < 256)
+         *             RW[increment_offset] += RO[256 * iter + id];
+         *     }
+         * }
+         */
+        0x43425844, 0xa353d5fd, 0x80bdd567, 0xce3392ef, 0xd7210985, 0x00000001, 0x00000270, 0x00000003,
+        0x0000002c, 0x0000003c, 0x0000004c, 0x4e475349, 0x00000008, 0x00000000, 0x00000008, 0x4e47534f,
+        0x00000008, 0x00000000, 0x00000008, 0x58454853, 0x0000021c, 0x00050050, 0x00000087, 0x0100086a,
+        0x04000059, 0x00208e46, 0x00000000, 0x00000001, 0x040000a2, 0x00107000, 0x00000000, 0x00000004,
+        0x040000a2, 0x00107000, 0x00000001, 0x00000010, 0x0400009e, 0x0011e000, 0x00000000, 0x00000010,
+        0x0200005f, 0x00024000, 0x02000068, 0x00000003, 0x0400009b, 0x00000100, 0x00000001, 0x00000001,
+        0x0b0000a8, 0x0011e0f2, 0x00000000, 0x0002400a, 0x00004001, 0x00000000, 0x00004002, 0x00000000,
+        0x00000000, 0x00000000, 0x00000000, 0x05000036, 0x00100012, 0x00000000, 0x00004001, 0x00000000,
+        0x01000030, 0x08000050, 0x00100022, 0x00000000, 0x0010000a, 0x00000000, 0x0020800a, 0x00000000,
+        0x00000000, 0x03040003, 0x0010001a, 0x00000000, 0x0a00008c, 0x00100022, 0x00000000, 0x00004001,
+        0x00000018, 0x00004001, 0x00000008, 0x0010000a, 0x00000000, 0x0002400a, 0x8b0000a7, 0x80002302,
+        0x00199983, 0x00100042, 0x00000000, 0x0010001a, 0x00000000, 0x00004001, 0x00000000, 0x00107006,
+        0x00000000, 0x010048be, 0x0700004f, 0x00100082, 0x00000000, 0x0010002a, 0x00000000, 0x00004001,
+        0x00000100, 0x0304001f, 0x0010003a, 0x00000000, 0x8b0000a7, 0x80008302, 0x00199983, 0x001000f2,
+        0x00000001, 0x0010001a, 0x00000000, 0x00004001, 0x00000000, 0x00107e46, 0x00000001, 0x8b0000a7,
+        0x80008302, 0x00199983, 0x001000f2, 0x00000002, 0x0010002a, 0x00000000, 0x00004001, 0x00000000,
+        0x0011ee46, 0x00000000, 0x07000000, 0x001000f2, 0x00000001, 0x00100e46, 0x00000001, 0x00100e46,
+        0x00000002, 0x090000a8, 0x0011e0f2, 0x00000000, 0x0010002a, 0x00000000, 0x00004001, 0x00000000,
+        0x00100e46, 0x00000001, 0x01000015, 0x0700001e, 0x00100012, 0x00000000, 0x0010000a, 0x00000000,
+        0x00004001, 0x00000001, 0x01000016, 0x0100003e,
+    };
+    static const D3D12_SHADER_BYTECODE cs = SHADER_BYTECODE(cs_code_dxbc);
+    static const struct
+    {
+        const char *name;
+        D3D12_QUERY_HEAP_TYPE heap_type;
+        D3D12_QUERY_TYPE query_type;
+        bool in_render_pass;
+    }
+    cases[] =
+    {
+        { "timestamp", D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, false },
+        { "occlusion", D3D12_QUERY_HEAP_TYPE_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION, false },
+        { "binary_occlusion", D3D12_QUERY_HEAP_TYPE_OCCLUSION, D3D12_QUERY_TYPE_BINARY_OCCLUSION, false },
+        { "occlusion_in_rp", D3D12_QUERY_HEAP_TYPE_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION, true },
+        { "binary_occlusion_in_rp", D3D12_QUERY_HEAP_TYPE_OCCLUSION, D3D12_QUERY_TYPE_BINARY_OCCLUSION, true },
+    };
+    static const float clear_color[] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    const unsigned int iter_count = 4096;
+    const unsigned int total_elems = 256 * iter_count;
+    const unsigned int query_count = 128; /* 128 * 8 bytes = 1024 bytes = 64 vec4s */
+    ID3D12QueryHeap *ts_heap, *occ_heap;
+    D3D12_ROOT_PARAMETER root_parameters[4];
+    D3D12_ROOT_SIGNATURE_DESC rs_desc;
+    D3D12_QUERY_HEAP_DESC heap_desc;
+    ID3D12Resource *work_list, *ro, *rw;
+    ID3D12RootSignature *rs;
+    ID3D12PipelineState *pso;
+    struct test_context context;
+    struct resource_readback rb;
+    uint32_t *init_work;
+    struct vec4 *init_ro;
+    unsigned int i, c;
+    HRESULT hr;
+
+    if (!init_test_context(&context, NULL))
+        return;
+
+    memset(root_parameters, 0, sizeof(root_parameters));
+    memset(&rs_desc, 0, sizeof(rs_desc));
+    rs_desc.pParameters = root_parameters;
+    rs_desc.NumParameters = ARRAY_SIZE(root_parameters);
+    root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    root_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    root_parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[2].Descriptor.ShaderRegister = 1;
+    root_parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[3].Constants.Num32BitValues = 1;
+
+    hr = create_root_signature(context.device, &rs_desc, &rs);
+    ok(SUCCEEDED(hr), "Failed to create root signature, hr %#x.\n", (int)hr);
+    pso = create_compute_pipeline_state(context.device, rs, cs);
+    ok(pso != NULL, "Failed to create compute pipeline state.\n");
+
+    memset(&heap_desc, 0, sizeof(heap_desc));
+    heap_desc.Count = query_count;
+    heap_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    hr = ID3D12Device_CreateQueryHeap(context.device, &heap_desc, &IID_ID3D12QueryHeap, (void **)&ts_heap);
+    ok(SUCCEEDED(hr), "Failed to create timestamp query heap, hr %#x.\n", (int)hr);
+
+    heap_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    hr = ID3D12Device_CreateQueryHeap(context.device, &heap_desc, &IID_ID3D12QueryHeap, (void **)&occ_heap);
+    ok(SUCCEEDED(hr), "Failed to create occlusion query heap, hr %#x.\n", (int)hr);
+
+    work_list = create_default_buffer(context.device, total_elems * sizeof(uint32_t),
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    ro = create_default_buffer(context.device, total_elems * sizeof(struct vec4),
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    rw = create_default_buffer(context.device, 256 * sizeof(struct vec4),
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    init_work = malloc(total_elems * sizeof(uint32_t));
+    init_ro = malloc(total_elems * sizeof(struct vec4));
+    for (i = 0; i < total_elems; i++)
+    {
+        init_work[i] = i & 255u;
+        init_ro[i].x = 1.0f;
+        init_ro[i].y = 1.0f;
+        init_ro[i].z = 1.0f;
+        init_ro[i].w = 1.0f;
+    }
+
+    /* Populate both query heaps once so all queries are valid to resolve. */
+    for (i = 0; i < query_count; i++)
+    {
+        ID3D12GraphicsCommandList_EndQuery(context.list, ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, i);
+        ID3D12GraphicsCommandList_BeginQuery(context.list, occ_heap, D3D12_QUERY_TYPE_OCCLUSION, i);
+        ID3D12GraphicsCommandList_EndQuery(context.list, occ_heap, D3D12_QUERY_TYPE_OCCLUSION, i);
+    }
+    ID3D12GraphicsCommandList_Close(context.list);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+    reset_command_list(context.list, context.allocator);
+
+    upload_buffer_data(work_list, 0, total_elems * sizeof(uint32_t),
+            init_work, context.queue, context.list);
+    reset_command_list(context.list, context.allocator);
+    transition_resource_state(context.list, work_list,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ID3D12GraphicsCommandList_Close(context.list);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+    reset_command_list(context.list, context.allocator);
+
+    /* WAR tests: Dispatch reads RO (NON_PIXEL_SHADER_RESOURCE) ->
+     * ResourceBarrier(NON_PIXEL_SHADER_RESOURCE -> COPY_DEST) (deferred!) ->
+     * ResolveQueryData overwrites tail of RO. */
+    for (c = 0; c < ARRAY_SIZE(cases); c++)
+    {
+        ID3D12QueryHeap *heap = cases[c].heap_type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP ? ts_heap : occ_heap;
+        UINT64 tail_offset = (UINT64)(256 * (iter_count - 1)) * sizeof(struct vec4);
+        unsigned int mismatches = 0;
+
+        vkd3d_test_set_context("WAR %s", cases[c].name);
+
+        upload_buffer_data(ro, 0, total_elems * sizeof(struct vec4),
+                init_ro, context.queue, context.list);
+        reset_command_list(context.list, context.allocator);
+
+        transition_resource_state(context.list, ro,
+                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, rs);
+        ID3D12GraphicsCommandList_SetPipelineState(context.list, pso);
+        ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 0,
+                ID3D12Resource_GetGPUVirtualAddress(rw));
+        ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(context.list, 1,
+                ID3D12Resource_GetGPUVirtualAddress(work_list));
+        ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(context.list, 2,
+                ID3D12Resource_GetGPUVirtualAddress(ro));
+        ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(context.list, 3, iter_count, 0);
+        ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+
+        /* Hits trivial_copy_resource: defers COMPUTE -> COPY WAR barrier. */
+        if (cases[c].in_render_pass)
+        {
+            /* Start an active render pass before the trivial barrier so inline ResolveQueryData
+             * is deferred into query_resolves and flushed on end_current_render_pass. */
+            ID3D12GraphicsCommandList_OMSetRenderTargets(context.list, 1, &context.rtv, false, NULL);
+            ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, context.rtv, clear_color, 0, NULL);
+            ID3D12GraphicsCommandList_SetGraphicsRootSignature(context.list, context.root_signature);
+            ID3D12GraphicsCommandList_SetPipelineState(context.list, context.pipeline_state);
+            ID3D12GraphicsCommandList_IASetPrimitiveTopology(context.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ID3D12GraphicsCommandList_RSSetViewports(context.list, 1, &context.viewport);
+            ID3D12GraphicsCommandList_RSSetScissorRects(context.list, 1, &context.scissor_rect);
+            ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+        }
+
+        transition_resource_state(context.list, ro,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        ID3D12GraphicsCommandList_ResolveQueryData(context.list, heap,
+                cases[c].query_type, 0, query_count, ro, tail_offset);
+
+        transition_resource_state(context.list, rw,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        get_buffer_readback_with_command_list(rw, DXGI_FORMAT_UNKNOWN, &rb, context.queue, context.list);
+        reset_command_list(context.list, context.allocator);
+
+        for (i = 0; i < 64; i++)
+        {
+            const struct vec4 *v = get_readback_vec4(&rb, i, 0);
+            if (v->x != (float)iter_count)
+                mismatches++;
+        }
+        ok(!mismatches, "WAR hazard detected (%s): %u/64 lanes read overwritten RO (lane 0 got %f, expected %f).\n",
+                cases[c].name, mismatches, get_readback_vec4(&rb, 0, 0)->x, (float)iter_count);
+        release_resource_readback(&rb);
+
+        transition_resource_state(context.list, rw,
+                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ID3D12GraphicsCommandList_Close(context.list);
+        exec_command_list(context.queue, context.list);
+        wait_queue_idle(context.device, context.queue);
+        reset_command_list(context.list, context.allocator);
+    }
+
+    /* RAW tests: ResolveQueryData writes RO (COPY_DEST) ->
+     * ResourceBarrier(COPY_DEST -> NON_PIXEL_SHADER_RESOURCE) (deferred!) ->
+     * Dispatch reads RO. */
+    for (c = 0; c < ARRAY_SIZE(cases); c++)
+    {
+        ID3D12QueryHeap *heap = cases[c].heap_type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP ? ts_heap : occ_heap;
+        unsigned int mismatches = 0;
+
+        vkd3d_test_set_context("RAW %s", cases[c].name);
+
+        upload_buffer_data(ro, 0, 64 * sizeof(struct vec4),
+                init_ro, context.queue, context.list);
+        reset_command_list(context.list, context.allocator);
+
+        if (cases[c].in_render_pass)
+        {
+            ID3D12GraphicsCommandList_OMSetRenderTargets(context.list, 1, &context.rtv, false, NULL);
+            ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, context.rtv, clear_color, 0, NULL);
+            ID3D12GraphicsCommandList_SetGraphicsRootSignature(context.list, context.root_signature);
+            ID3D12GraphicsCommandList_SetPipelineState(context.list, context.pipeline_state);
+            ID3D12GraphicsCommandList_IASetPrimitiveTopology(context.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ID3D12GraphicsCommandList_RSSetViewports(context.list, 1, &context.viewport);
+            ID3D12GraphicsCommandList_RSSetScissorRects(context.list, 1, &context.scissor_rect);
+            ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+        }
+
+        ID3D12GraphicsCommandList_ResolveQueryData(context.list, heap,
+                cases[c].query_type, 0, query_count, ro, 0);
+
+        /* Hits trivial_copy_resource: defers COPY -> COMPUTE RAW barrier. */
+        transition_resource_state(context.list, ro,
+                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, rs);
+        ID3D12GraphicsCommandList_SetPipelineState(context.list, pso);
+        ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 0,
+                ID3D12Resource_GetGPUVirtualAddress(rw));
+        ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(context.list, 1,
+                ID3D12Resource_GetGPUVirtualAddress(work_list));
+        ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(context.list, 2,
+                ID3D12Resource_GetGPUVirtualAddress(ro));
+        ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(context.list, 3, 1, 0);
+        ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+
+        transition_resource_state(context.list, rw,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        get_buffer_readback_with_command_list(rw, DXGI_FORMAT_UNKNOWN, &rb, context.queue, context.list);
+        reset_command_list(context.list, context.allocator);
+
+        for (i = 0; i < 64; i++)
+        {
+            const struct vec4 *v = get_readback_vec4(&rb, i, 0);
+            if (cases[c].heap_type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP)
+            {
+                if (v->x == 1.0f && v->y == 1.0f)
+                    mismatches++;
+            }
+            else
+            {
+                /* Occlusion / binary occlusion queries had 0 draws -> 0.0f */
+                if (v->x != 0.0f || v->y != 0.0f)
+                    mismatches++;
+            }
+        }
+        ok(!mismatches, "RAW hazard detected (%s): %u/64 lanes read stale RO (lane 0 got %f, %f).\n",
+                cases[c].name, mismatches, get_readback_vec4(&rb, 0, 0)->x, get_readback_vec4(&rb, 0, 0)->y);
+        release_resource_readback(&rb);
+
+        transition_resource_state(context.list, ro,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        transition_resource_state(context.list, rw,
+                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ID3D12GraphicsCommandList_Close(context.list);
+        exec_command_list(context.queue, context.list);
+        wait_queue_idle(context.device, context.queue);
+        reset_command_list(context.list, context.allocator);
+    }
+
+    vkd3d_test_set_context(NULL);
+    free(init_work);
+    free(init_ro);
+    ID3D12Resource_Release(work_list);
+    ID3D12Resource_Release(ro);
+    ID3D12Resource_Release(rw);
+    ID3D12QueryHeap_Release(ts_heap);
+    ID3D12QueryHeap_Release(occ_heap);
+    ID3D12PipelineState_Release(pso);
+    ID3D12RootSignature_Release(rs);
+    destroy_test_context(&context);
+}

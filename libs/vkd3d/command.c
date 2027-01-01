@@ -11505,16 +11505,19 @@ static void d3d12_command_list_end_transfer_batch_if_trivial(struct d3d12_comman
     }
 }
 
-static void d3d12_command_list_begin_transfer(struct d3d12_command_list *list)
+static void d3d12_command_list_flush_transfer_war_barrier(struct d3d12_command_list *list)
 {
-    if (list->transfer_batch.write_after_read_hazard_stages & ~list->transfer_batch.shader_resource_execution_stages_are_idle)
+    VkPipelineStageFlags2 src_stages = list->transfer_batch.write_after_read_hazard_stages &
+            ~list->transfer_batch.shader_resource_execution_stages_are_idle;
+
+    if (src_stages)
     {
         const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
         VkMemoryBarrier2 vk_memory_barrier;
         VkDependencyInfo dep_info;
 
+        assert(!(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE));
         d3d12_command_list_check_end_of_command_list_cleanup(list);
-        d3d12_command_list_end_current_render_pass(list, true);
 
         memset(&vk_memory_barrier, 0, sizeof(vk_memory_barrier));
         memset(&dep_info, 0, sizeof(dep_info));
@@ -11523,23 +11526,30 @@ static void d3d12_command_list_begin_transfer(struct d3d12_command_list *list)
         dep_info.pMemoryBarriers = &vk_memory_barrier;
 
         vk_memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        vk_memory_barrier.srcStageMask =
-                list->transfer_batch.write_after_read_hazard_stages &
-                ~list->transfer_batch.shader_resource_execution_stages_are_idle;
+        vk_memory_barrier.srcStageMask = src_stages;
         vk_memory_barrier.srcAccessMask = 0;
-        vk_memory_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        vk_memory_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
         vk_memory_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
 
         list->transfer_batch.write_after_read_hazard_stages = 0;
 
         /* Any possible RESOURCE -> COPY_DEST barrier has been resolved now.
          * Until we observe actual resource work, we can ignore any further RESOURCE -> COPY_DEST barrier. */
-        list->transfer_batch.shader_resource_execution_stages_are_idle |= vk_memory_barrier.srcStageMask;
+        list->transfer_batch.shader_resource_execution_stages_are_idle |= src_stages;
 
         VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
         d3d12_command_list_debug_mark_label(list, "RESOURCE -> COPY_DEST", 1.0f, 1.0f, 0.0f, 1.0f);
         VKD3D_BREADCRUMB_TAG("RESOURCE -> COPY_DEST late barrier");
         VKD3D_BREADCRUMB_COMMAND(BARRIER);
+    }
+}
+
+static void d3d12_command_list_begin_transfer(struct d3d12_command_list *list)
+{
+    if (list->transfer_batch.write_after_read_hazard_stages & ~list->transfer_batch.shader_resource_execution_stages_are_idle)
+    {
+        d3d12_command_list_end_current_render_pass(list, true);
+        d3d12_command_list_flush_transfer_war_barrier(list);
     }
 }
 
@@ -11645,8 +11655,9 @@ static void d3d12_command_list_end_transfer_batch(struct d3d12_command_list *lis
         dep_info.pMemoryBarriers = &vk_memory_barrier;
 
         vk_memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        /* We only do magic inside COPY_BIT stage. RESOLVES are different beasts. */
-        vk_memory_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        /* We only do magic inside COPY_BIT/CLEAR_BIT stages (copies, query resolves, WBI).
+         * RESOLVES are different beasts. */
+        vk_memory_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
         vk_memory_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         vk_memory_barrier.dstStageMask = list->transfer_batch.read_after_write_hazard_stages;
         vk_memory_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
@@ -11679,6 +11690,7 @@ static void d3d12_command_list_end_wbi_batch(struct d3d12_command_list *list)
         return;
 
     d3d12_command_list_check_end_of_command_list_cleanup(list);
+    d3d12_command_list_flush_transfer_war_barrier(list);
 
     first = 0;
 
@@ -13724,7 +13736,7 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
         {
             /* If we're doing a transfer barrier, fuse in any lingering COPY -> RESOURCE barrier. */
             d3d12_command_list_barrier_batch_add_global_transition(list, batch,
-                   VK_PIPELINE_STAGE_2_COPY_BIT, 0,
+                   VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT, 0,
                    list->transfer_batch.read_after_write_hazard_stages, VK_ACCESS_2_SHADER_READ_BIT);
             list->transfer_batch.read_after_write_hazard_stages = 0;
         }
@@ -13734,7 +13746,7 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
             /* If we're doing a transfer barrier, fuse in any lingering RESOURCE -> COPY barrier. */
             d3d12_command_list_barrier_batch_add_global_transition(list, batch,
                     list->transfer_batch.write_after_read_hazard_stages, 0,
-                    VK_PIPELINE_STAGE_2_COPY_BIT, 0);
+                    VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT, 0);
             list->transfer_batch.shader_resource_execution_stages_are_idle |= list->transfer_batch.write_after_read_hazard_stages;
             list->transfer_batch.write_after_read_hazard_stages = 0;
         }
@@ -17663,6 +17675,7 @@ static void d3d12_command_list_flush_query_resolves(struct d3d12_command_list *l
         return;
 
     d3d12_command_list_check_end_of_command_list_cleanup(list);
+    d3d12_command_list_flush_transfer_war_barrier(list);
 
     for (i = 0; i < list->query_resolve_count; i++)
         d3d12_command_list_execute_query_resolve(list, &list->query_resolves[i]);
@@ -17907,15 +17920,21 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(d3d12_command_
         if (list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE)
             d3d12_command_list_add_query_resolve(list, &entry);
         else
+        {
+            d3d12_command_list_end_transfer_batch(list, false);
+            d3d12_command_list_begin_transfer(list);
             d3d12_command_list_execute_query_resolve(list, &entry);
+        }
     }
     else
     {
         d3d12_command_list_end_current_render_pass(list, true);
+        d3d12_command_list_end_transfer_batch(list, false);
+        d3d12_command_list_begin_transfer(list);
 
         d3d12_command_list_read_query_range(list, query_heap->vk_query_pool, start_index, query_count);
         d3d12_command_list_mark_copy_buffer_write(list, buffer->res.vk_buffer,
-                buffer->mem.offset + aligned_dst_buffer_offset, sizeof(uint64_t),
+                buffer->mem.offset + aligned_dst_buffer_offset, stride * query_count,
                 !!(buffer->flags & VKD3D_RESOURCE_RESERVED));
         VK_CALL(vkCmdCopyQueryPoolResults(list->cmd.vk_command_buffer, query_heap->vk_query_pool,
                 start_index, query_count, buffer->res.vk_buffer, buffer->mem.offset + aligned_dst_buffer_offset,
@@ -20297,6 +20316,11 @@ static void STDMETHODCALLTYPE d3d12_command_list_WriteBufferImmediate(d3d12_comm
         }
         else
         {
+            d3d12_command_list_flush_dgc_batch(list);
+            d3d12_command_list_end_transfer_batch(list, false);
+            d3d12_command_list_begin_transfer(list);
+            if (!(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE))
+                do_flush = true;
             VK_CALL(vkCmdWriteBufferMarkerAMD(list->cmd.vk_command_buffer, stage,
                     resource->vk_buffer, offset, parameters[i].Value));
         }
@@ -20316,6 +20340,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_WriteBufferImmediate(d3d12_comm
             else
             {
                 /* Flush pending transfers first to maintain correct order of operations */
+                d3d12_command_list_flush_dgc_batch(list);
                 d3d12_command_list_end_transfer_batch(list, false);
                 d3d12_command_list_flush_rtas_batch(list);
                 d3d12_command_list_end_wbi_batch(list);
