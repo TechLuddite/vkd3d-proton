@@ -1678,6 +1678,101 @@ void test_device_removed_reason(void)
     ok(!refcount, "ID3D12Device has %u references left.\n", refcount);
 }
 
+void test_device_removed_extended_data(void)
+{
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 breadcrumbs1;
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs;
+    ID3D12CommandAllocator *command_allocator;
+    ID3D12GraphicsCommandList *command_list;
+    D3D12_DRED_PAGE_FAULT_OUTPUT1 page_fault1;
+    D3D12_DRED_PAGE_FAULT_OUTPUT page_fault;
+    ID3D12DeviceRemovedExtendedData1 *dred1;
+    ID3D12DeviceRemovedExtendedData *dred;
+    ID3D12CommandQueue *queue;
+    ID3D12Device *tmp_device;
+    unsigned int refcount;
+    ID3D12Device *device;
+    HRESULT hr;
+
+    if (!(device = create_device()))
+    {
+        skip("Failed to create device.\n");
+        return;
+    }
+
+    /* Some games query this for crash telemetry and dereference the result without checking it. */
+    hr = ID3D12Device_QueryInterface(device, &IID_ID3D12DeviceRemovedExtendedData, (void **)&dred);
+    ok(hr == S_OK, "Failed to query ID3D12DeviceRemovedExtendedData, hr %#x.\n", (int)hr);
+    hr = ID3D12Device_QueryInterface(device, &IID_ID3D12DeviceRemovedExtendedData1, (void **)&dred1);
+    ok(hr == S_OK, "Failed to query ID3D12DeviceRemovedExtendedData1, hr %#x.\n", (int)hr);
+
+    if (FAILED(hr) || !dred)
+    {
+        if (dred)
+            ID3D12DeviceRemovedExtendedData_Release(dred);
+        ID3D12Device_Release(device);
+        return;
+    }
+
+    refcount = get_refcount(device);
+    ok(refcount == 3, "Got unexpected refcount %u.\n", refcount);
+    ID3D12DeviceRemovedExtendedData_Release(dred);
+
+    hr = ID3D12DeviceRemovedExtendedData1_QueryInterface(dred1, &IID_ID3D12DeviceRemovedExtendedData, (void **)&dred);
+    ok(hr == S_OK, "Got unexpected hr %#x.\n", (int)hr);
+    ID3D12DeviceRemovedExtendedData_Release(dred);
+
+    hr = ID3D12DeviceRemovedExtendedData1_QueryInterface(dred1, &IID_ID3D12Device, (void **)&tmp_device);
+    ok(hr == S_OK, "Got unexpected hr %#x.\n", (int)hr);
+    ok(tmp_device == device, "Got unexpected device pointer %p, expected %p.\n", tmp_device, device);
+    ID3D12Device_Release(tmp_device);
+
+    refcount = get_refcount(device);
+    ok(refcount == 2, "Got unexpected refcount %u.\n", refcount);
+
+    /* There is nothing to report while the device is alive. */
+    hr = ID3D12DeviceRemovedExtendedData1_GetAutoBreadcrumbsOutput(dred1, &breadcrumbs);
+    ok(hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, "Got unexpected hr %#x.\n", (int)hr);
+    hr = ID3D12DeviceRemovedExtendedData1_GetPageFaultAllocationOutput(dred1, &page_fault);
+    ok(hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, "Got unexpected hr %#x.\n", (int)hr);
+    hr = ID3D12DeviceRemovedExtendedData1_GetAutoBreadcrumbsOutput1(dred1, &breadcrumbs1);
+    ok(hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, "Got unexpected hr %#x.\n", (int)hr);
+    hr = ID3D12DeviceRemovedExtendedData1_GetPageFaultAllocationOutput1(dred1, &page_fault1);
+    ok(hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, "Got unexpected hr %#x.\n", (int)hr);
+
+    /* Execute a command list in the recording state to remove the device. */
+    queue = create_command_queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL);
+    hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &IID_ID3D12CommandAllocator, (void **)&command_allocator);
+    ok(SUCCEEDED(hr), "Failed to create command allocator, hr %#x.\n", (int)hr);
+    hr = ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            command_allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&command_list);
+    ok(SUCCEEDED(hr), "Failed to create command list, hr %#x.\n", (int)hr);
+    exec_command_list(queue, command_list);
+    hr = ID3D12Device_GetDeviceRemovedReason(device);
+    ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#x.\n", (int)hr);
+
+    /* DRED was not enabled through ID3D12DeviceRemovedExtendedDataSettings. */
+    hr = ID3D12DeviceRemovedExtendedData1_GetAutoBreadcrumbsOutput(dred1, &breadcrumbs);
+    ok(hr == DXGI_ERROR_UNSUPPORTED, "Got unexpected hr %#x.\n", (int)hr);
+    hr = ID3D12DeviceRemovedExtendedData1_GetPageFaultAllocationOutput(dred1, &page_fault);
+    ok(hr == DXGI_ERROR_UNSUPPORTED, "Got unexpected hr %#x.\n", (int)hr);
+    hr = ID3D12DeviceRemovedExtendedData1_GetAutoBreadcrumbsOutput1(dred1, &breadcrumbs1);
+    ok(hr == DXGI_ERROR_UNSUPPORTED, "Got unexpected hr %#x.\n", (int)hr);
+    hr = ID3D12DeviceRemovedExtendedData1_GetPageFaultAllocationOutput1(dred1, &page_fault1);
+    ok(hr == DXGI_ERROR_UNSUPPORTED, "Got unexpected hr %#x.\n", (int)hr);
+
+    ID3D12GraphicsCommandList_Release(command_list);
+    ID3D12CommandAllocator_Release(command_allocator);
+    ID3D12CommandQueue_Release(queue);
+
+    /* The interface keeps the device alive. */
+    refcount = ID3D12Device_Release(device);
+    ok(refcount == 1, "Got unexpected refcount %u.\n", refcount);
+    refcount = ID3D12DeviceRemovedExtendedData1_Release(dred1);
+    ok(!refcount, "ID3D12DeviceRemovedExtendedData1 has %u references left.\n", refcount);
+}
+
 void test_enumerate_meta_commands(void)
 {
     D3D12_META_COMMAND_DESC dummy_desc, *descs;
