@@ -2792,6 +2792,7 @@ static HRESULT vkd3d_select_physical_device(struct vkd3d_instance *instance,
     VkPhysicalDeviceProperties device_properties;
     VkPhysicalDevice device = VK_NULL_HANDLE;
     VkPhysicalDevice *physical_devices;
+    char uuid_filter[VKD3D_PATH_MAX];
     char filter[VKD3D_PATH_MAX];
     bool has_filter;
     uint32_t count;
@@ -2799,6 +2800,7 @@ static HRESULT vkd3d_select_physical_device(struct vkd3d_instance *instance,
     VkResult vr;
 
     has_filter = vkd3d_get_env_var("VKD3D_FILTER_DEVICE_NAME", filter, sizeof(filter));
+    vkd3d_get_env_var("VKD3D_FILTER_DEVICE_UUID", uuid_filter, sizeof(uuid_filter));
 
     count = 0;
     if ((vr = VK_CALL(vkEnumeratePhysicalDevices(vk_instance, &count, NULL))) < 0)
@@ -2845,6 +2847,33 @@ static HRESULT vkd3d_select_physical_device(struct vkd3d_instance *instance,
             continue;
         }
 
+        if (uuid_filter[0])
+        {
+            VkPhysicalDeviceIDProperties id_properties;
+            VkPhysicalDeviceProperties2 properties2;
+            char uuid[2 * VK_UUID_SIZE + 1];
+            unsigned int j;
+
+            id_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+            id_properties.pNext = NULL;
+            properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            properties2.pNext = &id_properties;
+            VK_CALL(vkGetPhysicalDeviceProperties2(physical_devices[i], &properties2));
+
+            for (j = 0; j < VK_UUID_SIZE; ++j)
+                sprintf(&uuid[2 * j], "%02x", id_properties.deviceUUID[j]);
+
+            if (ascii_strcasecmp(uuid, uuid_filter))
+            {
+                INFO("Device %s UUID %s doesn't match VKD3D_FILTER_DEVICE_UUID=%s, skipping.\n",
+                        device_properties.deviceName, uuid, uuid_filter);
+                continue;
+            }
+
+            if (!device)
+                device = physical_devices[i];
+        }
+
         if (device_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !dgpu_device)
             dgpu_device = physical_devices[i];
         else if (device_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && !igpu_device)
@@ -2853,6 +2882,12 @@ static HRESULT vkd3d_select_physical_device(struct vkd3d_instance *instance,
 
     if (!device)
         device = dgpu_device ? dgpu_device : igpu_device;
+    if (!device && uuid_filter[0])
+    {
+        ERR("No physical device matches VKD3D_FILTER_DEVICE_UUID=%s and any active name filter.\n", uuid_filter);
+        vkd3d_free(physical_devices);
+        return E_FAIL;
+    }
     if (!device)
         device = physical_devices[0];
 

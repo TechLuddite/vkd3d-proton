@@ -222,6 +222,12 @@ commas or semicolons.
  - `VKD3D_VULKAN_DEVICE` - a zero-based device index. Use to force the selected
    Vulkan device.
  - `VKD3D_FILTER_DEVICE_NAME` - skips devices that don't include this substring.
+ - `VKD3D_FILTER_DEVICE_UUID` - selects a Vulkan device by its full `deviceUUID`, as
+   reported by `vulkaninfo`. Use 32 hexadecimal characters without dashes.
+   Hexadecimal digits are case-insensitive. During automatic selection, the device
+   must also match `VKD3D_FILTER_DEVICE_NAME` if set. If no device matches, device
+   creation fails. A supplied Vulkan device or a valid `VKD3D_VULKAN_DEVICE`
+   index takes precedence.
  - `VKD3D_DISABLE_EXTENSIONS` - a list of Vulkan extensions that vkd3d-proton should
    not use even if available.
  - `VKD3D_TEST_DEBUG` - enables additional debug messages in tests. Set to 0, 1
