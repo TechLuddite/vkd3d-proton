@@ -5271,6 +5271,486 @@ void test_raytracing_collection_handle_invariance(void)
     destroy_raytracing_test_context(&context);
 }
 
+void test_raytracing_collection_shaderless_hit_group(void)
+{
+    D3D12_ROOT_SIGNATURE_DESC root_signature_desc;
+    D3D12_DESCRIPTOR_RANGE descriptor_ranges[2];
+    D3D12_ROOT_PARAMETER root_parameters[2];
+    struct raytracing_test_context context;
+    ID3D12StateObjectProperties *props;
+    struct test_rt_geometry test_rtases;
+    D3D12_HIT_GROUP_DESC hit_group_desc;
+    ID3D12RootSignature *dummy_global_rs;
+    ID3D12RootSignature *dummy_local_rs;
+    ID3D12RootSignature *global_rs;
+    struct test_geometry test_geom;
+    ID3D12RootSignature *local_rs;
+    ID3D12StateObject *collection;
+    struct rt_pso_factory factory;
+    ID3D12StateObject *rtpso;
+    ID3D12Device *device;
+    const void *ident;
+    HRESULT hr;
+
+    if (!init_raytracing_test_context(&context, D3D12_RAYTRACING_TIER_1_0))
+        return;
+
+    device = context.context.device;
+
+    /* Global RS for get_default_rt_lib(). */
+    memset(&root_signature_desc, 0, sizeof(root_signature_desc));
+    memset(root_parameters, 0, sizeof(root_parameters));
+    memset(descriptor_ranges, 0, sizeof(descriptor_ranges));
+    root_signature_desc.NumParameters = 2;
+    root_signature_desc.pParameters = root_parameters;
+    root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    root_parameters[0].DescriptorTable.NumDescriptorRanges = 2;
+    root_parameters[0].DescriptorTable.pDescriptorRanges = descriptor_ranges;
+    descriptor_ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    descriptor_ranges[0].NumDescriptors = 2;
+    descriptor_ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    descriptor_ranges[1].OffsetInDescriptorsFromTableStart = 2;
+    descriptor_ranges[1].NumDescriptors = 1;
+    root_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_parameters[1].Constants.Num32BitValues = 1;
+    root_parameters[1].Constants.RegisterSpace = 0;
+    root_parameters[1].Constants.ShaderRegister = 0;
+    hr = create_root_signature(device, &root_signature_desc, &global_rs);
+    ok(SUCCEEDED(hr), "Failed to create global root signature, hr #%x.\n", (int)hr);
+
+    /* Local RS for RayMiss in get_default_rt_lib(). */
+    memset(&root_signature_desc, 0, sizeof(root_signature_desc));
+    memset(root_parameters, 0, sizeof(root_parameters));
+    root_signature_desc.NumParameters = 2;
+    root_signature_desc.pParameters = root_parameters;
+    root_signature_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE;
+    root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_parameters[0].Constants.Num32BitValues = 1;
+    root_parameters[0].Constants.RegisterSpace = 1;
+    root_parameters[0].Constants.ShaderRegister = 0;
+    root_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_parameters[1].Constants.Num32BitValues = 1;
+    root_parameters[1].Constants.RegisterSpace = 1;
+    root_parameters[1].Constants.ShaderRegister = 1;
+    hr = create_root_signature(device, &root_signature_desc, &local_rs);
+    ok(SUCCEEDED(hr), "Failed to create local root signature, hr #%x.\n", (int)hr);
+
+    /* Simple global RS for get_dummy_raygen_rt_lib() (u0 space 0). */
+    memset(&root_signature_desc, 0, sizeof(root_signature_desc));
+    memset(root_parameters, 0, sizeof(root_parameters));
+    root_signature_desc.NumParameters = 1;
+    root_signature_desc.pParameters = root_parameters;
+    root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    hr = create_root_signature(device, &root_signature_desc, &dummy_global_rs);
+    ok(SUCCEEDED(hr), "Failed to create dummy global root signature, hr #%x.\n", (int)hr);
+
+    /* Conflicting local RS (descriptor table for u0 space 0) to verify a shader-less
+     * COLLECTION does not leak its local root signature into the consuming RTPSO. */
+    memset(&root_signature_desc, 0, sizeof(root_signature_desc));
+    memset(root_parameters, 0, sizeof(root_parameters));
+    memset(descriptor_ranges, 0, sizeof(descriptor_ranges));
+    root_signature_desc.NumParameters = 1;
+    root_signature_desc.pParameters = root_parameters;
+    root_signature_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE;
+    root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[0].DescriptorTable.NumDescriptorRanges = 1;
+    root_parameters[0].DescriptorTable.pDescriptorRanges = descriptor_ranges;
+    descriptor_ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    descriptor_ranges[0].NumDescriptors = 1;
+    hr = create_root_signature(device, &root_signature_desc, &dummy_local_rs);
+    ok(SUCCEEDED(hr), "Failed to create dummy local root signature, hr #%x.\n", (int)hr);
+
+    /* 1. COLLECTION containing only a shader-less triangle hit group, linked into an RTPSO and dispatched. */
+    {
+        static const struct vec2 ray_pos_data[2] = { { 0.0f, 0.0f }, { 50.0f, 0.0f } };
+        uint8_t sbt_data[D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT * 3] = { 0 };
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc;
+        D3D12_DISPATCH_RAYS_DESC dispatch_desc;
+        D3D12_EXPORT_DESC dxil_exports[2] = {
+            { u"RayGen", u"RayGen", 0 },
+            { u"RayMiss", u"RayMiss", 0 },
+        };
+        const WCHAR *miss_export[] = { u"RayMiss" };
+        ID3D12Resource *ray_positions;
+        struct resource_readback rb;
+        ID3D12DescriptorHeap *heap;
+        ID3D12Resource *ray_colors;
+        unsigned int local_rs_idx;
+        const void *raygen_ident;
+        const void *miss_ident;
+        const void *hit_ident;
+        ID3D12Resource *sbt;
+        float miss_vals[2];
+        const struct vec2 *res;
+
+        memset(&hit_group_desc, 0, sizeof(hit_group_desc));
+        hit_group_desc.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+        hit_group_desc.HitGroupExport = u"ShaderlessHitGroup";
+
+        rt_pso_factory_init(&factory);
+        rt_pso_factory_add_hit_group(&factory, &hit_group_desc);
+        rt_pso_factory_add_pipeline_config(&factory, 1);
+        rt_pso_factory_add_shader_config(&factory, 8, 8);
+        rt_pso_factory_add_global_root_signature(&factory, global_rs);
+        collection = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_COLLECTION);
+        ok(!!collection, "Failed to create COLLECTION with shader-less hit group.\n");
+
+        if (collection)
+        {
+            rt_pso_factory_init(&factory);
+            rt_pso_factory_add_global_root_signature(&factory, global_rs);
+            rt_pso_factory_add_pipeline_config(&factory, 1);
+            rt_pso_factory_add_shader_config(&factory, 8, 8);
+            rt_pso_factory_add_dxil_library(&factory, get_default_rt_lib(), ARRAY_SIZE(dxil_exports), dxil_exports);
+            local_rs_idx = rt_pso_factory_add_local_root_signature(&factory, local_rs);
+            rt_pso_factory_add_subobject_to_exports_association(&factory, local_rs_idx, ARRAY_SIZE(miss_export), miss_export);
+            rt_pso_factory_add_existing_collection(&factory, collection, 0, NULL);
+            rtpso = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE);
+            ok(!!rtpso, "Failed to create RTPSO linking shader-less hit group COLLECTION.\n");
+
+            if (rtpso)
+            {
+                hr = ID3D12StateObject_QueryInterface(rtpso, &IID_ID3D12StateObjectProperties, (void **)&props);
+                ok(SUCCEEDED(hr), "Failed to query ID3D12StateObjectProperties, hr #%x.\n", (int)hr);
+                raygen_ident = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"RayGen");
+                miss_ident = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"RayMiss");
+                hit_ident = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"ShaderlessHitGroup");
+                ok(!!raygen_ident, "Failed to query RayGen identifier.\n");
+                ok(!!miss_ident, "Failed to query RayMiss identifier.\n");
+                ok(!!hit_ident, "Failed to query ShaderlessHitGroup identifier.\n");
+
+                if (raygen_ident && miss_ident && hit_ident)
+                {
+                    init_test_geometry(device, &test_geom);
+                    init_rt_geometry(&context, &test_rtases, &test_geom, 1, 10.0f, 1, 1.0f, 100.0f, 0);
+
+                    memcpy(sbt_data, raygen_ident, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+                    memcpy(sbt_data + D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT, miss_ident, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+                    miss_vals[0] = 42.0f;
+                    miss_vals[1] = 99.0f;
+                    memcpy(sbt_data + D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT + D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES,
+                            miss_vals, sizeof(miss_vals));
+                    memcpy(sbt_data + 2 * D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT, hit_ident, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+
+                    sbt = create_upload_buffer(device, sizeof(sbt_data), sbt_data);
+                    ray_positions = create_upload_buffer(device, sizeof(ray_pos_data), ray_pos_data);
+                    ray_colors = create_default_buffer(device, sizeof(struct vec2) * 2,
+                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    heap = create_gpu_descriptor_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3);
+
+                    memset(&srv_desc, 0, sizeof(srv_desc));
+                    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+                    srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    srv_desc.RaytracingAccelerationStructure.Location = ID3D12Resource_GetGPUVirtualAddress(test_rtases.top_rtas.rtas);
+                    ID3D12Device_CreateShaderResourceView(device, NULL, &srv_desc, get_cpu_descriptor_handle(&context.context, heap, 0));
+
+                    memset(&srv_desc, 0, sizeof(srv_desc));
+                    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    srv_desc.Buffer.NumElements = 2;
+                    srv_desc.Buffer.StructureByteStride = sizeof(struct vec2);
+                    ID3D12Device_CreateShaderResourceView(device, ray_positions, &srv_desc, get_cpu_descriptor_handle(&context.context, heap, 1));
+
+                    memset(&uav_desc, 0, sizeof(uav_desc));
+                    uav_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    uav_desc.Buffer.NumElements = 2;
+                    uav_desc.Buffer.StructureByteStride = sizeof(struct vec2);
+                    ID3D12Device_CreateUnorderedAccessView(device, ray_colors, NULL, &uav_desc, get_cpu_descriptor_handle(&context.context, heap, 2));
+
+                    ID3D12GraphicsCommandList4_SetPipelineState1(context.list4, rtpso);
+                    ID3D12GraphicsCommandList4_SetDescriptorHeaps(context.list4, 1, &heap);
+                    ID3D12GraphicsCommandList4_SetComputeRootSignature(context.list4, global_rs);
+                    ID3D12GraphicsCommandList4_SetComputeRootDescriptorTable(context.list4, 0,
+                            ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap));
+                    ID3D12GraphicsCommandList4_SetComputeRoot32BitConstant(context.list4, 1, 0, 0);
+
+                    memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+                    dispatch_desc.RayGenerationShaderRecord.StartAddress = ID3D12Resource_GetGPUVirtualAddress(sbt);
+                    dispatch_desc.RayGenerationShaderRecord.SizeInBytes = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
+                    dispatch_desc.MissShaderTable.StartAddress = ID3D12Resource_GetGPUVirtualAddress(sbt) + D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
+                    dispatch_desc.MissShaderTable.SizeInBytes = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
+                    dispatch_desc.MissShaderTable.StrideInBytes = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
+                    dispatch_desc.HitGroupTable.StartAddress = ID3D12Resource_GetGPUVirtualAddress(sbt) + 2 * D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
+                    dispatch_desc.HitGroupTable.SizeInBytes = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
+                    dispatch_desc.HitGroupTable.StrideInBytes = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
+                    dispatch_desc.Width = 2;
+                    dispatch_desc.Height = 1;
+                    dispatch_desc.Depth = 1;
+                    ID3D12GraphicsCommandList4_DispatchRays(context.list4, &dispatch_desc);
+
+                    transition_resource_state(context.context.list, ray_colors,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    get_buffer_readback_with_command_list(ray_colors, DXGI_FORMAT_UNKNOWN, &rb,
+                            context.context.queue, context.context.list);
+                    res = rb.data;
+                    ok(compare_float(res[0].x, 0.0f, 0) && compare_float(res[0].y, 0.0f, 0),
+                            "Hit ray expected (0, 0), got (%.2f, %.2f).\n", res[0].x, res[0].y);
+                    ok(compare_float(res[1].x, 42.0f, 0) && compare_float(res[1].y, 99.0f, 0),
+                            "Miss ray expected (42, 99), got (%.2f, %.2f).\n", res[1].x, res[1].y);
+                    release_resource_readback(&rb);
+
+                    ID3D12DescriptorHeap_Release(heap);
+                    ID3D12Resource_Release(ray_colors);
+                    ID3D12Resource_Release(ray_positions);
+                    ID3D12Resource_Release(sbt);
+                    destroy_rt_geometry(&test_rtases);
+                    destroy_test_geometry(&test_geom);
+                }
+
+                ID3D12StateObjectProperties_Release(props);
+                ID3D12StateObject_Release(rtpso);
+            }
+            ID3D12StateObject_Release(collection);
+        }
+    }
+
+    /* 2. Shader-less COLLECTION with a local RS should not leak its local RS onto RTPSO shaders. */
+    {
+        memset(&hit_group_desc, 0, sizeof(hit_group_desc));
+        hit_group_desc.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+        hit_group_desc.HitGroupExport = u"ShaderlessHitGroupLocalRS";
+
+        rt_pso_factory_init(&factory);
+        rt_pso_factory_add_hit_group(&factory, &hit_group_desc);
+        rt_pso_factory_add_pipeline_config(&factory, 1);
+        rt_pso_factory_add_shader_config(&factory, 8, 8);
+        rt_pso_factory_add_local_root_signature(&factory, dummy_local_rs);
+        collection = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_COLLECTION);
+        ok(!!collection, "Failed to create shader-less COLLECTION with local RS.\n");
+
+        if (collection)
+        {
+            rt_pso_factory_init(&factory);
+            rt_pso_factory_add_dxil_library(&factory, get_dummy_raygen_rt_lib(), 0, NULL);
+            rt_pso_factory_add_pipeline_config(&factory, 1);
+            rt_pso_factory_add_shader_config(&factory, 8, 8);
+            rt_pso_factory_add_global_root_signature(&factory, dummy_global_rs);
+            rt_pso_factory_add_existing_collection(&factory, collection, 0, NULL);
+            rtpso = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE);
+            ok(!!rtpso, "Failed to create RTPSO from shader-less COLLECTION with local RS.\n");
+
+            if (rtpso)
+            {
+                ID3D12StateObject_QueryInterface(rtpso, &IID_ID3D12StateObjectProperties, (void **)&props);
+                ident = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"ShaderlessHitGroupLocalRS");
+                ok(!!ident, "Failed to query ShaderlessHitGroupLocalRS identifier.\n");
+                ID3D12StateObjectProperties_Release(props);
+                ID3D12StateObject_Release(rtpso);
+            }
+            ID3D12StateObject_Release(collection);
+        }
+    }
+
+    /* 3. Selective export filtering (NumExports > 0) on a deferred shader-less COLLECTION. */
+    {
+        D3D12_HIT_GROUP_DESC hit_groups[2];
+        D3D12_EXPORT_DESC col_export;
+
+        memset(hit_groups, 0, sizeof(hit_groups));
+        hit_groups[0].Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+        hit_groups[0].HitGroupExport = u"EmptyHitGroup0";
+        hit_groups[1].Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+        hit_groups[1].HitGroupExport = u"EmptyHitGroup1";
+
+        rt_pso_factory_init(&factory);
+        rt_pso_factory_add_hit_group(&factory, &hit_groups[0]);
+        rt_pso_factory_add_hit_group(&factory, &hit_groups[1]);
+        rt_pso_factory_add_pipeline_config(&factory, 1);
+        rt_pso_factory_add_shader_config(&factory, 8, 8);
+        collection = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_COLLECTION);
+        ok(!!collection, "Failed to create multi-hit-group shader-less COLLECTION.\n");
+
+        if (collection)
+        {
+            memset(&col_export, 0, sizeof(col_export));
+            col_export.Name = u"EmptyHitGroup1";
+
+            rt_pso_factory_init(&factory);
+            rt_pso_factory_add_dxil_library(&factory, get_dummy_raygen_rt_lib(), 0, NULL);
+            rt_pso_factory_add_pipeline_config(&factory, 1);
+            rt_pso_factory_add_shader_config(&factory, 8, 8);
+            rt_pso_factory_add_global_root_signature(&factory, dummy_global_rs);
+            rt_pso_factory_add_existing_collection(&factory, collection, 1, &col_export);
+            rtpso = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE);
+            ok(!!rtpso, "Failed to create RTPSO with selective export from shader-less COLLECTION.\n");
+
+            if (rtpso)
+            {
+                ID3D12StateObject_QueryInterface(rtpso, &IID_ID3D12StateObjectProperties, (void **)&props);
+                ident = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"EmptyHitGroup1");
+                ok(!!ident, "Expected valid identifier for exported EmptyHitGroup1.\n");
+                ident = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"EmptyHitGroup0");
+                ok(!ident, "Did not expect identifier for unexported EmptyHitGroup0.\n");
+                ID3D12StateObjectProperties_Release(props);
+                ID3D12StateObject_Release(rtpso);
+            }
+            ID3D12StateObject_Release(collection);
+        }
+    }
+
+    /* 4. Standalone RTPSO with global RS + direct shader-less hit group must not bind to degenerate variant 0. */
+    {
+        uint8_t zero_ident[D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES] = { 0 };
+        uint8_t direct_ident[D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES] = { 0 };
+        uint8_t local_only_ident[D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES] = { 0 };
+
+        memset(&hit_group_desc, 0, sizeof(hit_group_desc));
+        hit_group_desc.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+        hit_group_desc.HitGroupExport = u"DirectShaderlessHitGroup";
+
+        /* With global RS -> variant 0 is degenerate (NULL RS), variant 1 is real (dummy_global_rs). */
+        rt_pso_factory_init(&factory);
+        rt_pso_factory_add_dxil_library(&factory, get_dummy_raygen_rt_lib(), 0, NULL);
+        rt_pso_factory_add_hit_group(&factory, &hit_group_desc);
+        rt_pso_factory_add_pipeline_config(&factory, 1);
+        rt_pso_factory_add_shader_config(&factory, 8, 8);
+        rt_pso_factory_add_global_root_signature(&factory, dummy_global_rs);
+        rtpso = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE);
+        ok(!!rtpso, "Failed to create standalone RTPSO with shader-less hit group.\n");
+
+        if (rtpso)
+        {
+            ID3D12StateObject_QueryInterface(rtpso, &IID_ID3D12StateObjectProperties, (void **)&props);
+            ident = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"DirectShaderlessHitGroup");
+            ok(!!ident, "Failed to query DirectShaderlessHitGroup identifier.\n");
+            if (ident)
+                memcpy(direct_ident, ident, sizeof(direct_ident));
+            ID3D12StateObjectProperties_Release(props);
+            ID3D12StateObject_Release(rtpso);
+        }
+
+        /* With only local RS -> variant 0 is the real pipeline (no degenerate variant). */
+        rt_pso_factory_init(&factory);
+        rt_pso_factory_add_dxil_library(&factory, get_dummy_raygen_rt_lib(), 0, NULL);
+        rt_pso_factory_add_hit_group(&factory, &hit_group_desc);
+        rt_pso_factory_add_pipeline_config(&factory, 1);
+        rt_pso_factory_add_shader_config(&factory, 8, 8);
+        rt_pso_factory_add_local_root_signature(&factory, dummy_local_rs);
+        rtpso = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE);
+        ok(!!rtpso, "Failed to create local-RS RTPSO with shader-less hit group.\n");
+
+        if (rtpso)
+        {
+            ID3D12StateObject_QueryInterface(rtpso, &IID_ID3D12StateObjectProperties, (void **)&props);
+            ident = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"DirectShaderlessHitGroup");
+            ok(!!ident, "Failed to query DirectShaderlessHitGroup identifier (local RS).\n");
+            if (ident)
+                memcpy(local_only_ident, ident, sizeof(local_only_ident));
+            ID3D12StateObjectProperties_Release(props);
+            ID3D12StateObject_Release(rtpso);
+        }
+
+        /* If the driver emits a non-zero handle for a shader-less hit group, the global-RS RTPSO
+         * must not have returned an all-zero handle from the uncompiled degenerate variant 0. */
+        if (memcmp(local_only_ident, zero_ident, sizeof(zero_ident)) != 0)
+            ok(memcmp(direct_ident, zero_ident, sizeof(zero_ident)) != 0,
+                    "DirectShaderlessHitGroup returned all-zero identifier from degenerate variant.\n");
+    }
+
+    /* 5. Bare shader-less COLLECTION without pipeline/shader configs, linked into RTPSO that provides them. */
+    {
+        memset(&hit_group_desc, 0, sizeof(hit_group_desc));
+        hit_group_desc.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+        hit_group_desc.HitGroupExport = u"BareShaderlessHitGroup";
+
+        rt_pso_factory_init(&factory);
+        rt_pso_factory_add_hit_group(&factory, &hit_group_desc);
+        collection = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_COLLECTION);
+        ok(!!collection, "Failed to create bare shader-less COLLECTION.\n");
+
+        if (collection)
+        {
+            rt_pso_factory_init(&factory);
+            rt_pso_factory_add_dxil_library(&factory, get_dummy_raygen_rt_lib(), 0, NULL);
+            rt_pso_factory_add_pipeline_config(&factory, 1);
+            rt_pso_factory_add_shader_config(&factory, 8, 8);
+            rt_pso_factory_add_global_root_signature(&factory, dummy_global_rs);
+            rt_pso_factory_add_existing_collection(&factory, collection, 0, NULL);
+            rtpso = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE);
+            ok(!!rtpso, "Failed to create RTPSO from bare shader-less COLLECTION.\n");
+
+            if (rtpso)
+            {
+                ID3D12StateObject_QueryInterface(rtpso, &IID_ID3D12StateObjectProperties, (void **)&props);
+                ident = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"BareShaderlessHitGroup");
+                ok(!!ident, "Failed to query BareShaderlessHitGroup identifier.\n");
+                ID3D12StateObjectProperties_Release(props);
+                ID3D12StateObject_Release(rtpso);
+            }
+            ID3D12StateObject_Release(collection);
+        }
+    }
+
+    /* 6. Negative checks: unresolved shader import, shader-less procedural hit group, and mismatched shader config. */
+    {
+        memset(&hit_group_desc, 0, sizeof(hit_group_desc));
+        hit_group_desc.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+        hit_group_desc.HitGroupExport = u"UnresolvedHitGroup";
+        hit_group_desc.ClosestHitShaderImport = u"MissingClosestHit";
+
+        rt_pso_factory_init(&factory);
+        rt_pso_factory_add_hit_group(&factory, &hit_group_desc);
+        rt_pso_factory_add_pipeline_config(&factory, 1);
+        rt_pso_factory_add_shader_config(&factory, 8, 8);
+        collection = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_COLLECTION);
+        ok(!collection, "Expected unresolved hit group COLLECTION without ALLOW_LOCAL_DEPENDENCIES to fail.\n");
+        if (collection)
+            ID3D12StateObject_Release(collection);
+
+        memset(&hit_group_desc, 0, sizeof(hit_group_desc));
+        hit_group_desc.Type = D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE;
+        hit_group_desc.HitGroupExport = u"EmptyProceduralHitGroup";
+
+        rt_pso_factory_init(&factory);
+        rt_pso_factory_add_hit_group(&factory, &hit_group_desc);
+        rt_pso_factory_add_pipeline_config(&factory, 1);
+        rt_pso_factory_add_shader_config(&factory, 8, 8);
+        collection = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_COLLECTION);
+        ok(!collection, "Expected shader-less procedural hit group COLLECTION to fail.\n");
+        if (collection)
+            ID3D12StateObject_Release(collection);
+
+        memset(&hit_group_desc, 0, sizeof(hit_group_desc));
+        hit_group_desc.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+        hit_group_desc.HitGroupExport = u"MismatchConfigHitGroup";
+
+        rt_pso_factory_init(&factory);
+        rt_pso_factory_add_hit_group(&factory, &hit_group_desc);
+        rt_pso_factory_add_pipeline_config(&factory, 1);
+        rt_pso_factory_add_shader_config(&factory, 16, 16);
+        collection = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_COLLECTION);
+        ok(!!collection, "Failed to create shader-less COLLECTION for mismatch check.\n");
+
+        if (collection)
+        {
+            rt_pso_factory_init(&factory);
+            rt_pso_factory_add_dxil_library(&factory, get_dummy_raygen_rt_lib(), 0, NULL);
+            rt_pso_factory_add_pipeline_config(&factory, 1);
+            rt_pso_factory_add_shader_config(&factory, 8, 8);
+            rt_pso_factory_add_global_root_signature(&factory, dummy_global_rs);
+            rt_pso_factory_add_existing_collection(&factory, collection, 0, NULL);
+            rtpso = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE);
+            ok(!rtpso, "Expected RTPSO creation to fail on mismatched shader config from shader-less COLLECTION.\n");
+            if (rtpso)
+                ID3D12StateObject_Release(rtpso);
+            ID3D12StateObject_Release(collection);
+        }
+    }
+
+    ID3D12RootSignature_Release(dummy_local_rs);
+    ID3D12RootSignature_Release(dummy_global_rs);
+    ID3D12RootSignature_Release(local_rs);
+    ID3D12RootSignature_Release(global_rs);
+    destroy_raytracing_test_context(&context);
+}
+
 void test_shader_execution_reordering_basic(void)
 {
 #undef NUM_RAYS
