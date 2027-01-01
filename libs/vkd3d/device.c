@@ -4299,23 +4299,51 @@ done:
 
 bool d3d12_device_is_uma(struct d3d12_device *device, bool *coherent)
 {
+    const VkMemoryPropertyFlags ignored_flags =
+            VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT |
+            VK_MEMORY_PROPERTY_PROTECTED_BIT;
+    const VkMemoryPropertyFlags host_coherent_flags =
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkMemoryPropertyFlags cached_coherent_flags =
+            host_coherent_flags | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    bool has_host_visible_coherent = false;
+    bool has_cached_coherent = false;
+    uint32_t heap_mask = 0;
     unsigned int i;
 
     if (coherent)
-        *coherent = true;
+        *coherent = false;
+
+    if (device->device_info.properties2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+        return false;
 
     for (i = 0; i < device->memory_properties.memoryTypeCount; ++i)
     {
-		/* Ignore these types. We never use them and they won't be HOST_VISIBLE. */
-		if (device->memory_properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
-			continue;
+        const VkMemoryType *type = &device->memory_properties.memoryTypes[i];
 
-        if (!(device->memory_properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-            return false;
-        if (coherent && !(device->memory_properties.memoryTypes[i].propertyFlags
-                & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-            *coherent = false;
+        /* Ignore types we never use for D3D12 allocations. */
+        if (type->propertyFlags & ignored_flags)
+            continue;
+
+        heap_mask |= 1u << type->heapIndex;
+
+        if (type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD)
+            continue;
+
+        if ((type->propertyFlags & host_coherent_flags) == host_coherent_flags)
+            has_host_visible_coherent = true;
+        if ((type->propertyFlags & cached_coherent_flags) == cached_coherent_flags)
+            has_cached_coherent = true;
     }
+
+    /* A UMA device exposes a single physical memory heap shared by CPU and GPU. */
+    if (!heap_mask || (heap_mask & (heap_mask - 1u)) || !has_host_visible_coherent)
+        return false;
+
+    if (coherent)
+        *coherent = has_cached_coherent;
 
     return true;
 }
