@@ -654,11 +654,29 @@ struct vkd3d_image_create_info
 
 static bool d3d12_device_should_use_image_compression_control(struct d3d12_device *device)
 {
+    if (!device->device_info.image_compression_control_features.imageCompressionControl)
+        return false;
+
     /* NV does not support this extension, but if they did, we wouldn't want to use it.
      * NV does not implement compression in a way where we would want to work around issues like this.
      * Disabling compression would likely not work around anything. */
-    return device->device_info.image_compression_control_features.imageCompressionControl &&
-            device->device_info.vulkan_1_2_properties.driverID != VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+    if (device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
+        return false;
+
+    /* On Turnip A7XX+, UBWC does not need the AMD DCC compression-disable workarounds.
+     * Pre-A7XX Adreno GPUs still need compression disabled in those cases. */
+    if (device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_TURNIP)
+        return device->device_info.properties2.properties.deviceID < 0x07010000;
+
+    return true;
+}
+
+static bool d3d12_device_should_use_mutable_format_to_disable_compression(struct d3d12_device *device)
+{
+    /* On Turnip, setting VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT without a format list forces
+     * linear tiling on pre-A750 GPUs and disables UBWC on A750+.
+     * Turnip supports VK_EXT_image_compression_control when disabling UBWC is actually needed. */
+    return device->device_info.vulkan_1_2_properties.driverID != VK_DRIVER_ID_MESA_TURNIP;
 }
 
 static VkImageUsageFlags vkd3d_filter_supported_image_usage(VkImageUsageFlags usage, VkFormatFeatureFlags2 features)
@@ -793,12 +811,15 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
             !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
         disable_compression = true;
 
+    if (VKD3D_CONFIG_FLAG_IS_SET(DISABLE_SIMULTANEOUS_UAV_COMPRESSION) &&
+            !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
+            (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) &&
+            (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+        disable_compression = true;
+
     if (!(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
     {
-        if (disable_compression ||
-                (VKD3D_CONFIG_FLAG_IS_SET(DISABLE_SIMULTANEOUS_UAV_COMPRESSION) &&
-                        (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) &&
-                        (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+        if (disable_compression && d3d12_device_should_use_mutable_format_to_disable_compression(device))
         {
             /* SIMULTANEOUS_ACCESS heavily implies that we should disable compression.
              * There is no way to do this from within Vulkan, but best effort is full mutable format,
@@ -824,7 +845,6 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
 
             image_info->flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
             memset(compat_list, 0, sizeof(*compat_list));
-            disable_compression = true;
         }
         else
         {
