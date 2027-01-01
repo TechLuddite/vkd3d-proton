@@ -20255,6 +20255,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_WriteBufferImmediate(d3d12_comm
 
     TRACE("iface %p, count %u, parameters %p, modes %p.\n", iface, count, parameters, modes);
 
+    if (count)
+        d3d12_command_list_flush_dgc_batch(list);
+
     /* Always flush WBI batch if we're outside a render pass instance, since
      * otherwise we're only calling end_wbi_batch in end_current_render_pass. */
     do_flush = !(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE);
@@ -20307,7 +20310,6 @@ static void STDMETHODCALLTYPE d3d12_command_list_WriteBufferImmediate(d3d12_comm
             {
                 /* Implicitly calls end_wbi_batch. We cannot have any pending transfers
                  * while inside a render pass instance that we would have to end. */
-                d3d12_command_list_flush_dgc_batch(list);
                 d3d12_command_list_end_current_render_pass(list, true);
 
                 /* Flush subsequent batches now that the render pass instance has ended */
@@ -21279,6 +21281,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_InitializeMetaCommand(d3d12_com
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
 
+    d3d12_command_list_flush_dgc_batch(list);
     d3d12_command_list_end_current_render_pass(list, true);
     d3d12_command_list_end_transfer_batch(list, false);
     d3d12_command_list_invalidate_all_state(list);

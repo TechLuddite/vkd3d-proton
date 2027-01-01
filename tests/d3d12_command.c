@@ -4803,6 +4803,372 @@ void test_write_buffer_immediate(void)
     destroy_test_context(&context);
 }
 
+void test_execute_indirect_write_buffer_immediate(void)
+{
+    struct indirect_draw
+    {
+        uint32_t draw_id;
+        D3D12_DRAW_ARGUMENTS draw;
+    };
+
+    static const struct indirect_draw initial_draws[3] =
+    {
+        { 0, { 1, 1, 0, 0 } },
+        { 2, { 1, 1, 0, 0 } },
+        { 0, { 0, 0, 0, 0 } },
+    };
+    static const uint32_t zeros[4] = { 0, 0, 0, 0 };
+
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER batch_params[128];
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER param;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc;
+    D3D12_INDIRECT_ARGUMENT_DESC arguments[2];
+    ID3D12GraphicsCommandList2 *command_list2;
+    ID3D12CommandSignature *command_signature;
+    D3D12_COMMAND_SIGNATURE_DESC cs_desc;
+    ID3D12GraphicsCommandList *command_list;
+    D3D12_WRITEBUFFERIMMEDIATE_MODE mode;
+    D3D12_QUERY_HEAP_DESC query_heap_desc;
+    D3D12_ROOT_PARAMETER root_params[2];
+    D3D12_ROOT_SIGNATURE_DESC rs_desc;
+    struct test_context_desc desc;
+    struct resource_readback rb;
+    struct test_context context;
+    ID3D12QueryHeap *query_heap;
+    ID3D12PipelineState *pso;
+    ID3D12CommandQueue *queue;
+    ID3D12Resource *arg_buffer;
+    ID3D12Resource *output;
+    ID3D12Device *device;
+    unsigned int i;
+    HRESULT hr;
+
+#include "shaders/command/headers/execute_indirect_tier11_draw.h"
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_root_signature = true;
+    desc.no_pipeline = true;
+    desc.no_render_target = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    device = context.device;
+    command_list = context.list;
+    queue = context.queue;
+
+    if (is_vkd3d_proton_device(device) &&
+            !is_vk_device_extension_supported(device, "VK_EXT_device_generated_commands"))
+    {
+        skip("DGC not supported.\n");
+        destroy_test_context(&context);
+        return;
+    }
+
+    if (FAILED(hr = ID3D12GraphicsCommandList_QueryInterface(command_list,
+            &IID_ID3D12GraphicsCommandList2, (void **)&command_list2)))
+    {
+        skip("ID3D12GraphicsCommandList2 not implemented.\n");
+        destroy_test_context(&context);
+        return;
+    }
+
+    memset(&query_heap_desc, 0, sizeof(query_heap_desc));
+    query_heap_desc.Type = D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS;
+    query_heap_desc.Count = 1;
+    hr = ID3D12Device_CreateQueryHeap(device, &query_heap_desc,
+            &IID_ID3D12QueryHeap, (void **)&query_heap);
+    ok(SUCCEEDED(hr), "Failed to create query heap, hr %#x.\n", (int)hr);
+
+    memset(root_params, 0, sizeof(root_params));
+    root_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_params[0].Constants.Num32BitValues = 1;
+    root_params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    root_params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    memset(&rs_desc, 0, sizeof(rs_desc));
+    rs_desc.NumParameters = ARRAY_SIZE(root_params);
+    rs_desc.pParameters = root_params;
+    hr = create_root_signature(device, &rs_desc, &context.root_signature);
+    ok(SUCCEEDED(hr), "Failed to create root signature, hr %#x.\n", (int)hr);
+
+    init_pipeline_state_desc(&pso_desc, context.root_signature, DXGI_FORMAT_UNKNOWN,
+            &execute_indirect_tier11_draw_dxbc, NULL, NULL);
+    pso_desc.PS.BytecodeLength = 0;
+    pso_desc.PS.pShaderBytecode = NULL;
+    hr = ID3D12Device_CreateGraphicsPipelineState(device, &pso_desc,
+            &IID_ID3D12PipelineState, (void **)&pso);
+    ok(SUCCEEDED(hr), "Failed to create PSO, hr %#x.\n", (int)hr);
+
+    memset(arguments, 0, sizeof(arguments));
+    arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    arguments[0].Constant.RootParameterIndex = 0;
+    arguments[0].Constant.DestOffsetIn32BitValues = 0;
+    arguments[0].Constant.Num32BitValuesToSet = 1;
+    arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+
+    memset(&cs_desc, 0, sizeof(cs_desc));
+    cs_desc.ByteStride = sizeof(struct indirect_draw);
+    cs_desc.NumArgumentDescs = ARRAY_SIZE(arguments);
+    cs_desc.pArgumentDescs = arguments;
+    hr = ID3D12Device_CreateCommandSignature(device, &cs_desc, context.root_signature,
+            &IID_ID3D12CommandSignature, (void **)&command_signature);
+    ok(SUCCEEDED(hr), "Failed to create command signature, hr %#x.\n", (int)hr);
+
+    arg_buffer = create_default_buffer(device, sizeof(initial_draws),
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    output = create_default_buffer(device, sizeof(zeros),
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+
+    /* Case 1: Outside active render pass + WriteBufferImmediate(DEFAULT).
+     * Active non-inline query keeps DGC draw deferred outside an active render pass
+     * even when explicit preprocess hoisting would otherwise split the command buffer. */
+    upload_buffer_data(arg_buffer, 0, sizeof(initial_draws), initial_draws, queue, command_list);
+    reset_command_list(command_list, context.allocator);
+    upload_buffer_data(output, 0, sizeof(zeros), zeros, queue, command_list);
+    reset_command_list(command_list, context.allocator);
+
+    transition_resource_state(command_list, arg_buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(command_list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(command_list, pso);
+    ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(command_list, 1,
+            ID3D12Resource_GetGPUVirtualAddress(output));
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(command_list, D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+
+    ID3D12GraphicsCommandList_ExecuteIndirect(command_list, command_signature, 1, arg_buffer, 0, NULL, 0);
+
+    param.Dest = ID3D12Resource_GetGPUVirtualAddress(arg_buffer);
+    param.Value = 1;
+    mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT;
+    ID3D12GraphicsCommandList2_WriteBufferImmediate(command_list2, 1, &param, &mode);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(output, DXGI_FORMAT_R32_UINT, &rb, queue, command_list);
+    ok(get_readback_uint(&rb, 0, 0, 0) == 1, "Case 1: Got output[0] = %u, expected 1.\n",
+            get_readback_uint(&rb, 0, 0, 0));
+    ok(get_readback_uint(&rb, 1, 0, 0) == 0, "Case 1: Got output[1] = %u, expected 0.\n",
+            get_readback_uint(&rb, 1, 0, 0));
+    release_resource_readback(&rb);
+    reset_command_list(command_list, context.allocator);
+
+    transition_resource_state(command_list, arg_buffer,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(arg_buffer, DXGI_FORMAT_R32_UINT, &rb, queue, command_list);
+    ok(get_readback_uint(&rb, 0, 0, 0) == 1, "Case 1: Got arg_buffer[0] = %u, expected 1.\n",
+            get_readback_uint(&rb, 0, 0, 0));
+    release_resource_readback(&rb);
+    reset_command_list(command_list, context.allocator);
+
+    /* Case 2: Outside active render pass + WriteBufferImmediate(MARKER_OUT). */
+    transition_resource_state(command_list, arg_buffer,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    upload_buffer_data(arg_buffer, 0, sizeof(initial_draws), initial_draws, queue, command_list);
+    reset_command_list(command_list, context.allocator);
+    upload_buffer_data(output, 0, sizeof(zeros), zeros, queue, command_list);
+    reset_command_list(command_list, context.allocator);
+
+    transition_resource_state(command_list, arg_buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(command_list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(command_list, pso);
+    ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(command_list, 1,
+            ID3D12Resource_GetGPUVirtualAddress(output));
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(command_list, D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+
+    ID3D12GraphicsCommandList_ExecuteIndirect(command_list, command_signature, 1, arg_buffer, 0, NULL, 0);
+
+    param.Dest = ID3D12Resource_GetGPUVirtualAddress(arg_buffer);
+    param.Value = 1;
+    mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+    ID3D12GraphicsCommandList2_WriteBufferImmediate(command_list2, 1, &param, &mode);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(output, DXGI_FORMAT_R32_UINT, &rb, queue, command_list);
+    ok(get_readback_uint(&rb, 0, 0, 0) == 1, "Case 2: Got output[0] = %u, expected 1.\n",
+            get_readback_uint(&rb, 0, 0, 0));
+    ok(get_readback_uint(&rb, 1, 0, 0) == 0, "Case 2: Got output[1] = %u, expected 0.\n",
+            get_readback_uint(&rb, 1, 0, 0));
+    release_resource_readback(&rb);
+    reset_command_list(command_list, context.allocator);
+
+    /* Case 3: Inside active render pass + WriteBufferImmediate(MARKER_OUT). */
+    transition_resource_state(command_list, arg_buffer,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    upload_buffer_data(arg_buffer, 0, sizeof(initial_draws), initial_draws, queue, command_list);
+    reset_command_list(command_list, context.allocator);
+    upload_buffer_data(output, 0, sizeof(zeros), zeros, queue, command_list);
+    reset_command_list(command_list, context.allocator);
+    transition_resource_state(command_list, arg_buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(command_list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(command_list, pso);
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(command_list, 0, 3, 0);
+    ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(command_list, 1,
+            ID3D12Resource_GetGPUVirtualAddress(output));
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(command_list, D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+
+    /* Start active render pass before queuing DGC draw. */
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 1, 1, 0, 0);
+    ID3D12GraphicsCommandList_ExecuteIndirect(command_list, command_signature, 1, arg_buffer, 0, NULL, 0);
+
+    param.Dest = ID3D12Resource_GetGPUVirtualAddress(arg_buffer);
+    param.Value = 1;
+    mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+    ID3D12GraphicsCommandList2_WriteBufferImmediate(command_list2, 1, &param, &mode);
+
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(output, DXGI_FORMAT_R32_UINT, &rb, queue, command_list);
+    ok(get_readback_uint(&rb, 0, 0, 0) == 1, "Case 3: Got output[0] = %u, expected 1.\n",
+            get_readback_uint(&rb, 0, 0, 0));
+    ok(get_readback_uint(&rb, 1, 0, 0) == 0, "Case 3: Got output[1] = %u, expected 0.\n",
+            get_readback_uint(&rb, 1, 0, 0));
+    ok(get_readback_uint(&rb, 3, 0, 0) == 1, "Case 3: Got output[3] = %u, expected 1.\n",
+            get_readback_uint(&rb, 3, 0, 0));
+    release_resource_readback(&rb);
+    reset_command_list(command_list, context.allocator);
+
+    transition_resource_state(command_list, arg_buffer,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(arg_buffer, DXGI_FORMAT_R32_UINT, &rb, queue, command_list);
+    ok(get_readback_uint(&rb, 0, 0, 0) == 1, "Case 3: Got arg_buffer[0] = %u, expected 1.\n",
+            get_readback_uint(&rb, 0, 0, 0));
+    release_resource_readback(&rb);
+    reset_command_list(command_list, context.allocator);
+
+    /* Case 4: Inside active render pass + batched WBI(DEFAULT) between two DGC draws. */
+    transition_resource_state(command_list, arg_buffer,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    upload_buffer_data(arg_buffer, 0, sizeof(initial_draws), initial_draws, queue, command_list);
+    reset_command_list(command_list, context.allocator);
+    upload_buffer_data(output, 0, sizeof(zeros), zeros, queue, command_list);
+    reset_command_list(command_list, context.allocator);
+
+    transition_resource_state(command_list, arg_buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(command_list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(command_list, pso);
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(command_list, 0, 3, 0);
+    ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(command_list, 1,
+            ID3D12Resource_GetGPUVirtualAddress(output));
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(command_list, D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 1, 1, 0, 0);
+    ID3D12GraphicsCommandList_ExecuteIndirect(command_list, command_signature, 1, arg_buffer, 0, NULL, 0);
+
+    param.Dest = ID3D12Resource_GetGPUVirtualAddress(arg_buffer);
+    param.Value = 1;
+    mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT;
+    ID3D12GraphicsCommandList2_WriteBufferImmediate(command_list2, 1, &param, &mode);
+
+    ID3D12GraphicsCommandList_ExecuteIndirect(command_list, command_signature, 1,
+            arg_buffer, sizeof(struct indirect_draw), NULL, 0);
+
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(output, DXGI_FORMAT_R32_UINT, &rb, queue, command_list);
+    ok(get_readback_uint(&rb, 0, 0, 0) == 1, "Case 4: Got output[0] = %u, expected 1.\n",
+            get_readback_uint(&rb, 0, 0, 0));
+    ok(get_readback_uint(&rb, 1, 0, 0) == 0, "Case 4: Got output[1] = %u, expected 0.\n",
+            get_readback_uint(&rb, 1, 0, 0));
+    ok(get_readback_uint(&rb, 2, 0, 0) == 1, "Case 4: Got output[2] = %u, expected 1.\n",
+            get_readback_uint(&rb, 2, 0, 0));
+    ok(get_readback_uint(&rb, 3, 0, 0) == 1, "Case 4: Got output[3] = %u, expected 1.\n",
+            get_readback_uint(&rb, 3, 0, 0));
+    release_resource_readback(&rb);
+    reset_command_list(command_list, context.allocator);
+
+    /* Case 5: Inside active render pass + 2 queued DGC draws + WBI hitting max batch size. */
+    transition_resource_state(command_list, arg_buffer,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    upload_buffer_data(arg_buffer, 0, sizeof(initial_draws), initial_draws, queue, command_list);
+    reset_command_list(command_list, context.allocator);
+    upload_buffer_data(output, 0, sizeof(zeros), zeros, queue, command_list);
+    reset_command_list(command_list, context.allocator);
+
+    transition_resource_state(command_list, arg_buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(command_list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(command_list, pso);
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(command_list, 0, 3, 0);
+    ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(command_list, 1,
+            ID3D12Resource_GetGPUVirtualAddress(output));
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(command_list, D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 1, 1, 0, 0);
+    ID3D12GraphicsCommandList_ExecuteIndirect(command_list, command_signature, 1, arg_buffer, 0, NULL, 0);
+    ID3D12GraphicsCommandList_ExecuteIndirect(command_list, command_signature, 1,
+            arg_buffer, sizeof(struct indirect_draw), NULL, 0);
+
+    batch_params[0].Dest = ID3D12Resource_GetGPUVirtualAddress(arg_buffer);
+    batch_params[0].Value = 1;
+    for (i = 1; i < ARRAY_SIZE(batch_params); i++)
+    {
+        batch_params[i].Dest = ID3D12Resource_GetGPUVirtualAddress(arg_buffer) + 2 * sizeof(struct indirect_draw);
+        batch_params[i].Value = i;
+    }
+    ID3D12GraphicsCommandList2_WriteBufferImmediate(command_list2, ARRAY_SIZE(batch_params), batch_params, NULL);
+
+    transition_resource_state(command_list, output,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(output, DXGI_FORMAT_R32_UINT, &rb, queue, command_list);
+    ok(get_readback_uint(&rb, 0, 0, 0) == 1, "Case 5: Got output[0] = %u, expected 1.\n",
+            get_readback_uint(&rb, 0, 0, 0));
+    ok(get_readback_uint(&rb, 1, 0, 0) == 0, "Case 5: Got output[1] = %u, expected 0.\n",
+            get_readback_uint(&rb, 1, 0, 0));
+    ok(get_readback_uint(&rb, 2, 0, 0) == 1, "Case 5: Got output[2] = %u, expected 1.\n",
+            get_readback_uint(&rb, 2, 0, 0));
+    ok(get_readback_uint(&rb, 3, 0, 0) == 1, "Case 5: Got output[3] = %u, expected 1.\n",
+            get_readback_uint(&rb, 3, 0, 0));
+    release_resource_readback(&rb);
+    reset_command_list(command_list, context.allocator);
+
+    transition_resource_state(command_list, arg_buffer,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(arg_buffer, DXGI_FORMAT_R32_UINT, &rb, queue, command_list);
+    ok(get_readback_uint(&rb, 0, 0, 0) == 1, "Case 5: Got arg_buffer[0] = %u, expected 1.\n",
+            get_readback_uint(&rb, 0, 0, 0));
+    release_resource_readback(&rb);
+
+    ID3D12Resource_Release(output);
+    ID3D12Resource_Release(arg_buffer);
+    ID3D12CommandSignature_Release(command_signature);
+    ID3D12PipelineState_Release(pso);
+    ID3D12QueryHeap_Release(query_heap);
+    ID3D12GraphicsCommandList2_Release(command_list2);
+    destroy_test_context(&context);
+}
+
 void test_aliasing_barrier(void)
 {
     /* This test mostly serves to verify that validation is clean,
