@@ -2238,36 +2238,52 @@ void test_suballocate_small_textures_size(void)
                     {
                         /* Adreno has layout rules because of which the required memory size
                          * can't necessarily be captured in some conservative estimate. The
-                         * calculation below should provide the exact required size, but doesn't
-                         * address specific things we don't hit here (e.g. 3D textures and UBWC). */
-                        unsigned int block_size, pitchalign, layer_size, l;
+                         * calculation below should provide the exact required size, including
+                         * UBWC metadata for non-compressed formats, but doesn't address 3D textures. */
+                        unsigned int block_size, pitchalign, heightalign, layer_size, ubwc_layer_size, l;
+                        bool is_r8g8 = tests[i].format == DXGI_FORMAT_R8G8_UNORM ||
+                                tests[i].format == DXGI_FORMAT_R8G8_UINT ||
+                                tests[i].format == DXGI_FORMAT_R8G8_TYPELESS;
+                        bool is_compressed = format_block_width(tests[i].format) > 1;
 
                         block_size = format_size(tests[i].format);
                         pitchalign = block_size * 64;
-                        if (block_size == 2)
+                        heightalign = 16;
+                        if (is_r8g8)
+                            heightalign = 32;
+                        else if (block_size == 2)
                             pitchalign *= 2;
 
                         /* Stride for each level is calculated based on the number of horizontal blocks
                          * and aligned to the required pitch alignment. Number of vertical blocks is
-                         * aligned to 16 for levels that use tiled mode, and aligned to 4 for the last
-                         * level due to hardware access. */
+                         * aligned to heightalign for levels that use tiled mode, and aligned to 4 for
+                         * the last level due to hardware access. UBWC-capable levels are aligned to
+                         * 4 KiB and add a 4 KiB metadata plane for these small texture sizes. */
                         layer_size = 0;
+                        ubwc_layer_size = 0;
                         for (l = 0; l < levels; ++l)
                         {
                             unsigned int nblocksx, nblocksy;
+                            bool is_tiled = (config->width >> l) >= 16;
 
                             nblocksx = max((config->width / format_block_width(tests[i].format)) >> l, 1);
                             nblocksy = max((config->height / format_block_height(tests[i].format)) >> l, 1);
-                            if ((config->width >> l) >= 16)
-                                nblocksy = align(nblocksy, 16);
+                            if (is_tiled)
+                                nblocksy = align(nblocksy, heightalign);
                             if ((l + 1) == levels)
                                 nblocksy = align(nblocksy, 4);
 
                             layer_size += align(nblocksx * block_size, pitchalign) * nblocksy;
+
+                            if (!is_compressed && is_tiled)
+                            {
+                                layer_size = align(layer_size, 4096);
+                                ubwc_layer_size += 4096;
+                            }
                         }
 
                         /* Specific alignment is required for layer size of any non-3D texture. */
-                        expected_size = align(layer_size, 4096) * layers;
+                        expected_size = (align(layer_size, 4096) + ubwc_layer_size) * layers;
                     }
                     else
                     {
