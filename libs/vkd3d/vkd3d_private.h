@@ -4094,6 +4094,12 @@ struct vkd3d_sampler_state
     size_t vk_descriptor_pools_size;
     size_t vk_descriptor_pool_count;
 
+    VkShaderModule embedded_sampler_vk_shader_module;
+    VkPipelineCache embedded_sampler_vk_pipeline_cache;
+    VkPipeline *embedded_sampler_vk_pipelines;
+    size_t embedded_sampler_vk_pipelines_size;
+    size_t embedded_sampler_vk_pipeline_count;
+
     struct vkd3d_sampler_custom_border_color *border_colors;
     size_t border_color_bank_size;
     size_t border_color_count;
@@ -4134,6 +4140,9 @@ void vkd3d_sampler_state_cleanup(struct vkd3d_sampler_state *state,
         struct d3d12_device *device);
 HRESULT vkd3d_sampler_state_create_static_sampler(struct vkd3d_sampler_state *state,
         struct d3d12_device *device, const D3D12_STATIC_SAMPLER_DESC1 *desc, VkSampler *vk_sampler);
+void vkd3d_sampler_state_register_embedded_samplers(struct vkd3d_sampler_state *state,
+        struct d3d12_device *device, const D3D12_STATIC_SAMPLER_DESC1 *descs,
+        const struct d3d12_root_signature_static_sampler_vk_desc *vk_descs, unsigned int count);
 HRESULT vkd3d_sampler_state_allocate_descriptor_set(struct vkd3d_sampler_state *state,
         struct d3d12_device *device, VkDescriptorSetLayout vk_layout, VkDescriptorSet *vk_set,
         VkDescriptorPool *vk_pool);

@@ -62,6 +62,7 @@ vkd3d_shaders =[
 
   'shaders/cs_gdeflate.comp',
   'shaders/cs_gdeflate_prepare.comp',
+  'shaders/cs_pin_embedded_sampler.comp',
 ]
 
 vkd3d_src = [

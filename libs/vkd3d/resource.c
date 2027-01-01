@@ -27,6 +27,7 @@
 #include "vkd3d_rw_spinlock.h"
 #include "vkd3d_descriptor_debug.h"
 #include "hashmap.h"
+#include <cs_pin_embedded_sampler.h>
 
 #define VKD3D_NULL_SRV_FORMAT DXGI_FORMAT_R8G8B8A8_UNORM
 #define VKD3D_NULL_UAV_FORMAT DXGI_FORMAT_R32_UINT
@@ -1761,9 +1762,16 @@ void vkd3d_sampler_state_cleanup(struct vkd3d_sampler_state *state,
     {
         struct vkd3d_sampler_entry *e = (struct vkd3d_sampler_entry *)hash_map_get_entry(&state->map, i);
 
-        if (e->entry.flags & HASH_MAP_ENTRY_OCCUPIED)
+        if ((e->entry.flags & HASH_MAP_ENTRY_OCCUPIED) && e->vk_sampler)
             VK_CALL(vkDestroySampler(device->vk_device, e->vk_sampler, NULL));
     }
+
+    for (i = 0; i < state->embedded_sampler_vk_pipeline_count; i++)
+        VK_CALL(vkDestroyPipeline(device->vk_device, state->embedded_sampler_vk_pipelines[i], NULL));
+
+    vkd3d_free(state->embedded_sampler_vk_pipelines);
+    VK_CALL(vkDestroyPipelineCache(device->vk_device, state->embedded_sampler_vk_pipeline_cache, NULL));
+    VK_CALL(vkDestroyShaderModule(device->vk_device, state->embedded_sampler_vk_shader_module, NULL));
 
     hash_map_free(&state->map);
 
@@ -1868,6 +1876,162 @@ HRESULT vkd3d_sampler_state_create_static_sampler(struct vkd3d_sampler_state *st
 
     pthread_mutex_unlock(&state->mutex);
     return S_OK;
+}
+
+static bool vkd3d_sampler_state_needs_embedded_sampler_pinning(struct d3d12_device *device)
+{
+    /* On NVIDIA's VK_EXT_descriptor_heap implementation, embedded static samplers are
+     * assigned slots in the sampler heap's reserved range lazily on pipeline creation
+     * and refcounted per live VkPipeline. The slot index is baked into compiled shader
+     * code and hashed into the pipeline cache key, so parallel or reordered pipeline
+     * creation across launches causes cached PSOs to miss on warm starts.
+     * Pre-registering and pinning each unique static sampler via a minimal compute
+     * pipeline when root signatures are created fixes slot order for the lifetime of
+     * the device, matching immutable samplers on the non-heap path. */
+    return d3d12_device_use_descriptor_heap(device) &&
+            device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+            device->device_info.descriptor_heap_properties.minSamplerHeapReservedRangeWithEmbedded >
+                    device->device_info.descriptor_heap_properties.minSamplerHeapReservedRange &&
+            !VKD3D_CONFIG_FLAG_IS_SET(SKIP_DRIVER_WORKAROUNDS);
+}
+
+void vkd3d_sampler_state_register_embedded_samplers(struct vkd3d_sampler_state *state,
+        struct d3d12_device *device, const D3D12_STATIC_SAMPLER_DESC1 *descs,
+        const struct d3d12_root_signature_static_sampler_vk_desc *vk_descs, unsigned int count)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkShaderDescriptorSetAndBindingMappingInfoEXT mapping_info;
+    VkDescriptorSetAndBindingMappingEXT *mappings = NULL;
+    VkPipelineCreateFlags2CreateInfo flags2;
+    VkComputePipelineCreateInfo pipeline_info;
+    struct vkd3d_sampler_entry entry;
+    unsigned int *new_indices = NULL;
+    unsigned int new_count = 0;
+    VkPipeline vk_pipeline;
+    unsigned int i, j;
+    VkResult vr;
+    int rc;
+
+    if (!count || !vkd3d_sampler_state_needs_embedded_sampler_pinning(device))
+        return;
+
+    if ((rc = pthread_mutex_lock(&state->mutex)))
+    {
+        ERR("Failed to lock mutex, rc %d.\n", rc);
+        return;
+    }
+
+    for (i = 0; i < count; i++)
+    {
+        if (hash_map_find(&state->map, &descs[i]))
+            continue;
+
+        for (j = 0; j < new_count; j++)
+        {
+            entry.desc = descs[new_indices[j]];
+            if (vkd3d_sampler_entry_compare(&descs[i], &entry.entry))
+                break;
+        }
+        if (j < new_count)
+            continue;
+
+        if (!new_indices)
+        {
+            if (!(new_indices = vkd3d_calloc(count, sizeof(*new_indices))))
+                goto unlock;
+            if (!(mappings = vkd3d_calloc(count, sizeof(*mappings))))
+                goto unlock;
+        }
+
+        new_indices[new_count] = i;
+        mappings[new_count].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT;
+        mappings[new_count].pNext = NULL;
+        mappings[new_count].descriptorSet = VKD3D_SHADER_STATIC_SAMPLERS_VIRTUAL_DESCRIPTOR_SET;
+        mappings[new_count].firstBinding = new_count;
+        mappings[new_count].bindingCount = 1;
+        mappings[new_count].resourceMask = VK_SPIRV_RESOURCE_TYPE_SAMPLER_BIT_EXT;
+        mappings[new_count].source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT;
+        mappings[new_count].sourceData.constantOffset.pEmbeddedSampler = &vk_descs[i].desc;
+        new_count++;
+    }
+
+    if (!new_count)
+        goto unlock;
+
+    if (!state->embedded_sampler_vk_shader_module)
+    {
+        VkShaderModuleCreateInfo module_info;
+
+        memset(&module_info, 0, sizeof(module_info));
+        module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        module_info.codeSize = sizeof(cs_pin_embedded_sampler);
+        module_info.pCode = cs_pin_embedded_sampler;
+
+        if ((vr = VK_CALL(vkCreateShaderModule(device->vk_device, &module_info,
+                NULL, &state->embedded_sampler_vk_shader_module))) < 0)
+        {
+            WARN("Failed to create embedded sampler pin shader module, vr %d.\n", vr);
+            goto unlock;
+        }
+    }
+
+    if (!state->embedded_sampler_vk_pipeline_cache)
+    {
+        VkPipelineCacheCreateInfo cache_info;
+
+        memset(&cache_info, 0, sizeof(cache_info));
+        cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        VK_CALL(vkCreatePipelineCache(device->vk_device, &cache_info,
+                NULL, &state->embedded_sampler_vk_pipeline_cache));
+    }
+
+    if (!vkd3d_array_reserve((void **)&state->embedded_sampler_vk_pipelines,
+            &state->embedded_sampler_vk_pipelines_size,
+            state->embedded_sampler_vk_pipeline_count + 1,
+            sizeof(*state->embedded_sampler_vk_pipelines)))
+        goto unlock;
+
+    memset(&mapping_info, 0, sizeof(mapping_info));
+    mapping_info.sType = VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT;
+    mapping_info.mappingCount = new_count;
+    mapping_info.pMappings = mappings;
+
+    memset(&flags2, 0, sizeof(flags2));
+    flags2.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO;
+    flags2.flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+
+    memset(&pipeline_info, 0, sizeof(pipeline_info));
+    pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pipeline_info.pNext = &flags2;
+    pipeline_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pipeline_info.stage.pNext = &mapping_info;
+    pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pipeline_info.stage.module = state->embedded_sampler_vk_shader_module;
+    pipeline_info.stage.pName = "main";
+    pipeline_info.layout = VK_NULL_HANDLE;
+    pipeline_info.basePipelineIndex = -1;
+
+    if ((vr = VK_CALL(vkCreateComputePipelines(device->vk_device,
+            state->embedded_sampler_vk_pipeline_cache, 1, &pipeline_info, NULL, &vk_pipeline))) < 0)
+    {
+        WARN("Failed to pin %u embedded static sampler(s), vr %d.\n", new_count, vr);
+        goto unlock;
+    }
+
+    state->embedded_sampler_vk_pipelines[state->embedded_sampler_vk_pipeline_count++] = vk_pipeline;
+
+    for (i = 0; i < new_count; i++)
+    {
+        memset(&entry, 0, sizeof(entry));
+        entry.desc = descs[new_indices[i]];
+        if (!hash_map_insert(&state->map, &descs[new_indices[i]], &entry.entry))
+            ERR("Failed to insert embedded sampler into hash map.\n");
+    }
+
+unlock:
+    vkd3d_free(mappings);
+    vkd3d_free(new_indices);
+    pthread_mutex_unlock(&state->mutex);
 }
 
 static VkResult vkd3d_sampler_state_create_descriptor_pool(struct d3d12_device *device, VkDescriptorPool *vk_pool)

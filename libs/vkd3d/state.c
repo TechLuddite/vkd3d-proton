@@ -1500,6 +1500,11 @@ static HRESULT d3d12_root_signature_init_local_static_samplers(struct d3d12_root
         }
     }
 
+    if (heap)
+        vkd3d_sampler_state_register_embedded_samplers(&root_signature->device->sampler_state,
+                root_signature->device, desc->pStaticSamplers,
+                root_signature->heap.vk_static_samplers_desc, desc->NumStaticSamplers);
+
     memcpy(root_signature->static_samplers_desc, desc->pStaticSamplers,
             sizeof(*root_signature->static_samplers_desc) * desc->NumStaticSamplers);
 
@@ -1590,7 +1595,13 @@ static HRESULT d3d12_root_signature_init_static_samplers(struct d3d12_root_signa
 
     hr = S_OK;
 
-    if (!heap)
+    if (heap)
+    {
+        vkd3d_sampler_state_register_embedded_samplers(&root_signature->device->sampler_state,
+                root_signature->device, desc->pStaticSamplers,
+                root_signature->heap.vk_static_samplers_desc, desc->NumStaticSamplers);
+    }
+    else
     {
         if (FAILED(hr = vkd3d_create_descriptor_set_layout(root_signature->device, 0,
                 desc->NumStaticSamplers, vk_binding_info,
