@@ -96,6 +96,7 @@ void test_check_feature_support(void)
     D3D12_FEATURE_DATA_FEATURE_LEVELS feature_levels;
     D3D12_FEATURE_DATA_ROOT_SIGNATURE root_signature;
     D3D_FEATURE_LEVEL max_supported_feature_level;
+    D3D12_FEATURE_DATA_ARCHITECTURE1 architecture1;
     D3D12_FEATURE_DATA_ARCHITECTURE architecture;
     D3D12_FEATURE_DATA_FORMAT_INFO format_info;
     unsigned int expected_plane_count;
@@ -156,12 +157,39 @@ void test_check_feature_support(void)
     trace("UMA %#x, cache coherent UMA %#x, tile based renderer %#x.\n",
             architecture.UMA, architecture.CacheCoherentUMA, architecture.TileBasedRenderer);
 
+    memset(&architecture1, 0, sizeof(architecture1));
+    hr = ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_ARCHITECTURE1,
+            &architecture1, sizeof(architecture1));
+    ok(hr == S_OK, "Got unexpected hr %#x.\n", (int)hr);
+    ok(!architecture1.NodeIndex, "Got unexpected node %u.\n", architecture1.NodeIndex);
+    ok(architecture1.TileBasedRenderer == architecture.TileBasedRenderer,
+            "Got unexpected tile based renderer %#x, expected %#x.\n",
+            architecture1.TileBasedRenderer, architecture.TileBasedRenderer);
+    ok(architecture1.UMA == architecture.UMA,
+            "Got unexpected UMA %#x, expected %#x.\n",
+            architecture1.UMA, architecture.UMA);
+    ok(architecture1.CacheCoherentUMA == architecture.CacheCoherentUMA,
+            "Got unexpected cache coherent UMA %#x, expected %#x.\n",
+            architecture1.CacheCoherentUMA, architecture.CacheCoherentUMA);
+    ok(!architecture1.CacheCoherentUMA || architecture1.UMA,
+            "Got unexpected cache coherent UMA %#x (UMA %#x).\n",
+            architecture1.CacheCoherentUMA, architecture1.UMA);
+    trace("ARCHITECTURE1: UMA %#x, cache coherent UMA %#x, tile based renderer %#x, isolated MMU %#x.\n",
+            architecture1.UMA, architecture1.CacheCoherentUMA,
+            architecture1.TileBasedRenderer, architecture1.IsolatedMMU);
+
     if (ID3D12Device_GetNodeCount(device) == 1)
     {
         memset(&architecture, 0, sizeof(architecture));
         architecture.NodeIndex = 1;
         hr = ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_ARCHITECTURE,
                 &architecture, sizeof(architecture));
+        ok(hr == E_INVALIDARG, "Got unexpected hr %#x.\n", (int)hr);
+
+        memset(&architecture1, 0, sizeof(architecture1));
+        architecture1.NodeIndex = 1;
+        hr = ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_ARCHITECTURE1,
+                &architecture1, sizeof(architecture1));
         ok(hr == E_INVALIDARG, "Got unexpected hr %#x.\n", (int)hr);
     }
 
