@@ -3883,6 +3883,14 @@ HRESULT STDMETHODCALLTYPE d3d12_device_QueryInterface(d3d12_device_iface *iface,
         return S_OK;
     }
 
+    if (IsEqualGUID(riid, &IID_ID3D12DeviceRemovedExtendedData) ||
+        IsEqualGUID(riid, &IID_ID3D12DeviceRemovedExtendedData1))
+    {
+        ID3D12DeviceRemovedExtendedData1_AddRef(&device->ID3D12DeviceRemovedExtendedData1_iface);
+        *object = &device->ID3D12DeviceRemovedExtendedData1_iface;
+        return S_OK;
+    }
+
     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(riid));
 
     *object = NULL;
@@ -9074,6 +9082,91 @@ static CONST_VTBL ID3D12DeviceConfiguration1Vtbl d3d12_device_configuration_vtbl
     d3d12_device_configuration_CreateVersionedRootSignatureDeserializerFromSubobjectInLibrary,
 };
 
+static struct d3d12_device *impl_from_ID3D12DeviceRemovedExtendedData1(ID3D12DeviceRemovedExtendedData1 *iface)
+{
+    if (!iface)
+        return NULL;
+    return CONTAINING_RECORD(iface, struct d3d12_device, ID3D12DeviceRemovedExtendedData1_iface);
+}
+
+static ULONG STDMETHODCALLTYPE d3d12_device_dred_AddRef(ID3D12DeviceRemovedExtendedData1 *iface)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceRemovedExtendedData1(iface);
+    return d3d12_device_add_ref_common(device);
+}
+
+static ULONG STDMETHODCALLTYPE d3d12_device_dred_Release(ID3D12DeviceRemovedExtendedData1 *iface)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceRemovedExtendedData1(iface);
+    return d3d12_device_release_common(device);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_dred_QueryInterface(ID3D12DeviceRemovedExtendedData1 *iface,
+        REFIID iid, void **object)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceRemovedExtendedData1(iface);
+    return d3d12_device_QueryInterface(&device->ID3D12Device_iface, iid, object);
+}
+
+static HRESULT d3d12_device_dred_get_result(struct d3d12_device *device)
+{
+    /* The DRED settings are stubs and we never record any data,
+     * so behave as if the application did not enable DRED. */
+    if (SUCCEEDED(d3d12_device_removed_reason(device)))
+        return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_dred_GetAutoBreadcrumbsOutput(
+        ID3D12DeviceRemovedExtendedData1 *iface, D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT *output)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceRemovedExtendedData1(iface);
+    TRACE("iface %p, output %p\n", iface, output);
+    memset(output, 0, sizeof(*output));
+    return d3d12_device_dred_get_result(device);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_dred_GetPageFaultAllocationOutput(
+        ID3D12DeviceRemovedExtendedData1 *iface, D3D12_DRED_PAGE_FAULT_OUTPUT *output)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceRemovedExtendedData1(iface);
+    TRACE("iface %p, output %p\n", iface, output);
+    memset(output, 0, sizeof(*output));
+    return d3d12_device_dred_get_result(device);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_dred_GetAutoBreadcrumbsOutput1(
+        ID3D12DeviceRemovedExtendedData1 *iface, D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 *output)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceRemovedExtendedData1(iface);
+    TRACE("iface %p, output %p\n", iface, output);
+    memset(output, 0, sizeof(*output));
+    return d3d12_device_dred_get_result(device);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_dred_GetPageFaultAllocationOutput1(
+        ID3D12DeviceRemovedExtendedData1 *iface, D3D12_DRED_PAGE_FAULT_OUTPUT1 *output)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceRemovedExtendedData1(iface);
+    TRACE("iface %p, output %p\n", iface, output);
+    memset(output, 0, sizeof(*output));
+    return d3d12_device_dred_get_result(device);
+}
+
+static CONST_VTBL ID3D12DeviceRemovedExtendedData1Vtbl d3d12_device_dred_vtbl =
+{
+    /* IUnknown methods */
+    d3d12_device_dred_QueryInterface,
+    d3d12_device_dred_AddRef,
+    d3d12_device_dred_Release,
+    /* ID3D12DeviceRemovedExtendedData methods */
+    d3d12_device_dred_GetAutoBreadcrumbsOutput,
+    d3d12_device_dred_GetPageFaultAllocationOutput,
+    /* ID3D12DeviceRemovedExtendedData1 methods */
+    d3d12_device_dred_GetAutoBreadcrumbsOutput1,
+    d3d12_device_dred_GetPageFaultAllocationOutput1,
+};
+
 #ifdef VKD3D_ENABLE_PROFILING
 #include "device_profiled.h"
 #endif
@@ -10723,6 +10816,7 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     device->ID3DLowLatencyDevice_iface.lpVtbl = &d3d_low_latency_device_vtbl;
     device->IAmdExtAntiLagApi_iface.lpVtbl = &d3d_amd_ext_anti_lag_vtbl;
     device->ID3D12DeviceConfiguration1_iface.lpVtbl = &d3d12_device_configuration_vtbl;
+    device->ID3D12DeviceRemovedExtendedData1_iface.lpVtbl = &d3d12_device_dred_vtbl;
 
     if ((rc = rwlock_init(&device->vertex_input_lock)))
     {

@@ -5988,4 +5988,16 @@ interface ID3D12DeviceRemovedExtendedData : IUnknown
     HRESULT GetPageFaultAllocationOutput(D3D12_DRED_PAGE_FAULT_OUTPUT *pOutput);
 };
 
+[
+    uuid(9727A022-CF1D-4DDA-9EBA-EFFA653FC506),
+    object,
+    local,
+    pointer_default(unique)
+]
+interface ID3D12DeviceRemovedExtendedData1 : ID3D12DeviceRemovedExtendedData
+{
+    HRESULT GetAutoBreadcrumbsOutput1(D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 *pOutput);
+    HRESULT GetPageFaultAllocationOutput1(D3D12_DRED_PAGE_FAULT_OUTPUT1 *pOutput);
+};
+
 cpp_quote("#pragma pop_macro(\"WIDL_EXPLICIT_AGGREGATE_RETURNS\")")

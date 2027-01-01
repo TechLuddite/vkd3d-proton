@@ -5886,6 +5886,7 @@ struct d3d12_device
     d3d_low_latency_device_iface ID3DLowLatencyDevice_iface;
     IAmdExtAntiLagApi IAmdExtAntiLagApi_iface;
     ID3D12DeviceConfiguration1 ID3D12DeviceConfiguration1_iface;
+    ID3D12DeviceRemovedExtendedData1 ID3D12DeviceRemovedExtendedData1_iface;
     LONG refcount;
 
     VkDevice vk_device;
