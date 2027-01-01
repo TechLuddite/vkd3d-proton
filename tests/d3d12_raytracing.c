@@ -36,10 +36,24 @@ static void destroy_raytracing_test_context(struct raytracing_test_context *cont
     destroy_test_context(&context->context);
 }
 
-static bool init_raytracing_test_context(struct raytracing_test_context *context, D3D12_RAYTRACING_TIER tier)
+static bool init_raytracing_test_context_ex(struct raytracing_test_context *context,
+        D3D12_RAYTRACING_TIER tier, bool use_direct_queue)
 {
-    if (!init_compute_test_context(&context->context))
-        return false;
+    if (use_direct_queue)
+    {
+        struct test_context_desc desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.no_render_target = true;
+        desc.no_root_signature = true;
+        desc.no_pipeline = true;
+        if (!init_test_context(&context->context, &desc))
+            return false;
+    }
+    else
+    {
+        if (!init_compute_test_context(&context->context))
+            return false;
+    }
 
     if (!context_supports_dxil(&context->context))
     {
@@ -76,6 +90,11 @@ static bool init_raytracing_test_context(struct raytracing_test_context *context
     }
 
     return true;
+}
+
+static bool init_raytracing_test_context(struct raytracing_test_context *context, D3D12_RAYTRACING_TIER tier)
+{
+    return init_raytracing_test_context_ex(context, tier, false);
 }
 
 static D3D12_SHADER_BYTECODE get_rayquery_shader(void)
@@ -4275,7 +4294,7 @@ static void test_raytracing_opacity_micro_map_inner(bool ray_query)
             triangle_to_omm_map, sizeof(triangle_to_omm_map), INDEX_BUFFER_OFFSET, DXGI_FORMAT_R32_UINT,
         },
         {
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD, 0,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE, 0,
             0,
             0,
             5,
@@ -5678,4 +5697,331 @@ void test_shader_execution_reordering_trace(void)
 void test_shader_execution_reordering_ray_query(void)
 {
     test_shader_execution_reordering_trace_inner(true);
+}
+
+void test_raytracing_build_input_overwrite(void)
+{
+    static const float tri_a[9] = { -1.0f, -1.0f, 0.0f, 1.0f, -1.0f, 0.0f, 0.0f, 1.0f, 0.0f };
+    static const float tri_b[9] = { 99.0f, 99.0f, 0.0f, 101.0f, 99.0f, 0.0f, 100.0f, 101.0f, 0.0f };
+    static const float ray_pos[2][2] = { { 0.0f, 0.0f }, { 100.0f, 100.0f } };
+    static const float miss_color[2] = { 10.0f, 20.0f };
+    static const float hit_color[2] = { 1.0f, 2.0f };
+    static const D3D12_RESOURCE_STATES read_states[] = {
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    };
+
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO blas_prebuild, tlas_prebuild;
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC blas_build, tlas_build;
+    D3D12_RAYTRACING_INSTANCE_DESC inst_a_desc, inst_b_desc;
+    D3D12_RAYTRACING_GEOMETRY_DESC geom_desc;
+    D3D12_DESCRIPTOR_RANGE descriptor_ranges[2];
+    D3D12_ROOT_SIGNATURE_DESC root_signature_desc;
+    D3D12_ROOT_PARAMETER root_parameters[2];
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu_handle;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle;
+    struct raytracing_test_context context;
+    ID3D12StateObjectProperties *props;
+    D3D12_DISPATCH_RAYS_DESC dispatch;
+    D3D12_HIT_GROUP_DESC hit_group;
+    struct rt_pso_factory factory;
+    struct resource_readback rb;
+    ID3D12DescriptorHeap *heap;
+    ID3D12RootSignature *global_rs;
+    ID3D12RootSignature *local_rs;
+    ID3D12StateObject *rtpso;
+    ID3D12Resource *vbo_a_upload, *vbo_b_upload, *vbo;
+    ID3D12Resource *inst_a_upload, *inst_b_upload, *inst_buf;
+    ID3D12Resource *blas, *tlas, *scratch;
+    ID3D12Resource *ray_positions, *ray_colors, *sbt;
+    uint8_t sbt_data[64 * 3];
+    const void *raygen_handle, *miss_handle, *hit_handle;
+    unsigned int descriptor_size, i, mode;
+    UINT64 scratch_size;
+    ID3D12Device *device;
+    HRESULT hr;
+
+    D3D12_EXPORT_DESC dxil_exports[] = {
+        { u"RayGen", NULL, 0 },
+        { u"RayMiss", NULL, 0 },
+        { u"RayClosest", NULL, 0 },
+    };
+
+    if (!init_raytracing_test_context_ex(&context, D3D12_RAYTRACING_TIER_1_0, true))
+        return;
+
+    device = context.context.device;
+    descriptor_size = ID3D12Device_GetDescriptorHandleIncrementSize(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    memset(&root_signature_desc, 0, sizeof(root_signature_desc));
+    memset(root_parameters, 0, sizeof(root_parameters));
+    memset(descriptor_ranges, 0, sizeof(descriptor_ranges));
+    root_signature_desc.NumParameters = 2;
+    root_signature_desc.pParameters = root_parameters;
+    root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    root_parameters[0].DescriptorTable.NumDescriptorRanges = 2;
+    root_parameters[0].DescriptorTable.pDescriptorRanges = descriptor_ranges;
+    descriptor_ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    descriptor_ranges[0].NumDescriptors = 2;
+    descriptor_ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    descriptor_ranges[1].OffsetInDescriptorsFromTableStart = 2;
+    descriptor_ranges[1].NumDescriptors = 1;
+    root_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_parameters[1].Constants.Num32BitValues = 1;
+    root_parameters[1].Constants.RegisterSpace = 0;
+    root_parameters[1].Constants.ShaderRegister = 0;
+    hr = create_root_signature(device, &root_signature_desc, &global_rs);
+    ok(SUCCEEDED(hr), "Failed to create global root signature, hr #%x.\n", (int)hr);
+
+    memset(&root_signature_desc, 0, sizeof(root_signature_desc));
+    memset(root_parameters, 0, sizeof(root_parameters));
+    root_signature_desc.NumParameters = 2;
+    root_signature_desc.pParameters = root_parameters;
+    root_signature_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE;
+    root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_parameters[0].Constants.Num32BitValues = 1;
+    root_parameters[0].Constants.RegisterSpace = 1;
+    root_parameters[0].Constants.ShaderRegister = 0;
+    root_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_parameters[1].Constants.Num32BitValues = 1;
+    root_parameters[1].Constants.RegisterSpace = 1;
+    root_parameters[1].Constants.ShaderRegister = 1;
+    hr = create_root_signature(device, &root_signature_desc, &local_rs);
+    ok(SUCCEEDED(hr), "Failed to create local root signature, hr #%x.\n", (int)hr);
+
+    memset(&hit_group, 0, sizeof(hit_group));
+    hit_group.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+    hit_group.ClosestHitShaderImport = u"RayClosest";
+    hit_group.HitGroupExport = u"HitTriangle";
+
+    rt_pso_factory_init(&factory);
+    rt_pso_factory_add_default_node_mask(&factory);
+    rt_pso_factory_add_state_object_config(&factory, D3D12_STATE_OBJECT_FLAG_NONE);
+    rt_pso_factory_add_global_root_signature(&factory, global_rs);
+    rt_pso_factory_add_local_root_signature(&factory, local_rs);
+    rt_pso_factory_add_pipeline_config(&factory, 1);
+    rt_pso_factory_add_shader_config(&factory, 8, 8);
+    rt_pso_factory_add_dxil_library(&factory, get_default_rt_lib(), ARRAY_SIZE(dxil_exports), dxil_exports);
+    rt_pso_factory_add_hit_group(&factory, &hit_group);
+    rtpso = rt_pso_factory_compile(&context, &factory, D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE);
+    ok(!!rtpso, "Failed to compile RTPSO.\n");
+
+    hr = ID3D12StateObject_QueryInterface(rtpso, &IID_ID3D12StateObjectProperties, (void **)&props);
+    ok(SUCCEEDED(hr), "Failed to query ID3D12StateObjectProperties, hr #%x.\n", (int)hr);
+    raygen_handle = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"RayGen");
+    miss_handle = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"RayMiss");
+    hit_handle = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"HitTriangle");
+    ok(raygen_handle && miss_handle && hit_handle, "Failed to get shader identifiers.\n");
+
+    memset(sbt_data, 0, sizeof(sbt_data));
+    memcpy(sbt_data + 0 * 64, miss_handle, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+    memcpy(sbt_data + 0 * 64 + D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, miss_color, sizeof(miss_color));
+    memcpy(sbt_data + 1 * 64, hit_handle, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+    memcpy(sbt_data + 1 * 64 + D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, hit_color, sizeof(hit_color));
+    memcpy(sbt_data + 2 * 64, raygen_handle, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+    ID3D12StateObjectProperties_Release(props);
+
+    sbt = create_upload_buffer(device, sizeof(sbt_data), sbt_data);
+    ray_positions = create_upload_buffer(device, sizeof(ray_pos), ray_pos);
+    ray_colors = create_default_buffer(device, sizeof(ray_pos),
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    vbo_a_upload = create_upload_buffer(device, sizeof(tri_a), tri_a);
+    vbo_b_upload = create_upload_buffer(device, sizeof(tri_b), tri_b);
+    vbo = create_default_buffer(device, sizeof(tri_a), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+    memset(&geom_desc, 0, sizeof(geom_desc));
+    geom_desc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+    geom_desc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+    geom_desc.Triangles.VertexBuffer.StartAddress = ID3D12Resource_GetGPUVirtualAddress(vbo);
+    geom_desc.Triangles.VertexBuffer.StrideInBytes = 3 * sizeof(float);
+    geom_desc.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+    geom_desc.Triangles.VertexCount = 3;
+
+    memset(&blas_build, 0, sizeof(blas_build));
+    blas_build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    blas_build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE;
+    blas_build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    blas_build.Inputs.NumDescs = 1;
+    blas_build.Inputs.pGeometryDescs = &geom_desc;
+    ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(context.device5, &blas_build.Inputs, &blas_prebuild);
+
+    memset(&tlas_build, 0, sizeof(tlas_build));
+    tlas_build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+    tlas_build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE;
+    tlas_build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    tlas_build.Inputs.NumDescs = 1;
+    ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(context.device5, &tlas_build.Inputs, &tlas_prebuild);
+
+    scratch_size = max(blas_prebuild.ScratchDataSizeInBytes, tlas_prebuild.ScratchDataSizeInBytes);
+    blas = create_default_buffer(device, blas_prebuild.ResultDataMaxSizeInBytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+    tlas = create_default_buffer(device, tlas_prebuild.ResultDataMaxSizeInBytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+    scratch = create_default_buffer(device, scratch_size,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    blas_build.DestAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(blas);
+    blas_build.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch);
+    tlas_build.DestAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(tlas);
+    tlas_build.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch);
+
+    memset(&inst_a_desc, 0, sizeof(inst_a_desc));
+    inst_a_desc.Transform[0][0] = 1.0f;
+    inst_a_desc.Transform[1][1] = 1.0f;
+    inst_a_desc.Transform[2][2] = 1.0f;
+    inst_a_desc.InstanceMask = 0x01;
+    inst_a_desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE;
+    inst_a_desc.AccelerationStructure = blas_build.DestAccelerationStructureData;
+
+    inst_b_desc = inst_a_desc;
+    inst_b_desc.Transform[0][3] = 100.0f;
+    inst_b_desc.Transform[1][3] = 100.0f;
+
+    inst_a_upload = create_upload_buffer(device, sizeof(inst_a_desc), &inst_a_desc);
+    inst_b_upload = create_upload_buffer(device, sizeof(inst_b_desc), &inst_b_desc);
+    inst_buf = create_default_buffer(device, sizeof(inst_a_desc), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    tlas_build.Inputs.InstanceDescs = ID3D12Resource_GetGPUVirtualAddress(inst_buf);
+
+    heap = create_gpu_descriptor_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3);
+    cpu_handle = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap);
+    gpu_handle = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap);
+
+    memset(&srv_desc, 0, sizeof(srv_desc));
+    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+    srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv_desc.Format = DXGI_FORMAT_UNKNOWN;
+    srv_desc.RaytracingAccelerationStructure.Location = tlas_build.DestAccelerationStructureData;
+    ID3D12Device_CreateShaderResourceView(device, NULL, &srv_desc, cpu_handle);
+    cpu_handle.ptr += descriptor_size;
+
+    memset(&srv_desc, 0, sizeof(srv_desc));
+    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv_desc.Format = DXGI_FORMAT_UNKNOWN;
+    srv_desc.Buffer.NumElements = 2;
+    srv_desc.Buffer.StructureByteStride = 2 * sizeof(float);
+    ID3D12Device_CreateShaderResourceView(device, ray_positions, &srv_desc, cpu_handle);
+    cpu_handle.ptr += descriptor_size;
+
+    memset(&uav_desc, 0, sizeof(uav_desc));
+    uav_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav_desc.Format = DXGI_FORMAT_UNKNOWN;
+    uav_desc.Buffer.NumElements = 2;
+    uav_desc.Buffer.StructureByteStride = 2 * sizeof(float);
+    ID3D12Device_CreateUnorderedAccessView(device, ray_colors, NULL, &uav_desc, cpu_handle);
+
+    memset(&dispatch, 0, sizeof(dispatch));
+    dispatch.Width = 2;
+    dispatch.Height = 1;
+    dispatch.Depth = 1;
+    dispatch.MissShaderTable.StartAddress = ID3D12Resource_GetGPUVirtualAddress(sbt);
+    dispatch.MissShaderTable.SizeInBytes = 64;
+    dispatch.MissShaderTable.StrideInBytes = 64;
+    dispatch.HitGroupTable.StartAddress = dispatch.MissShaderTable.StartAddress + 64;
+    dispatch.HitGroupTable.SizeInBytes = 64;
+    dispatch.HitGroupTable.StrideInBytes = 64;
+    dispatch.RayGenerationShaderRecord.StartAddress = dispatch.HitGroupTable.StartAddress + 64;
+    dispatch.RayGenerationShaderRecord.SizeInBytes = 64;
+
+    /* Test overwriting BLAS vertex buffer (mode 0) and TLAS instance buffer (mode 1)
+     * immediately after BuildRaytracingAccelerationStructure via a transition to COPY_DEST
+     * and CopyBufferRegion. */
+    for (mode = 0; mode < 2; mode++)
+    {
+        for (i = 0; i < ARRAY_SIZE(read_states); i++)
+        {
+            D3D12_RESOURCE_STATES read_state = read_states[i];
+            float r0x, r0y, r1x, r1y;
+
+            vkd3d_test_set_context("mode %u (%s), read_state %#x",
+                    mode, mode == 0 ? "BLAS VBO overwrite" : "TLAS instance overwrite", read_state);
+
+            if (mode == 0)
+            {
+                ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, vbo, 0, vbo_a_upload, 0, sizeof(tri_a));
+                transition_resource_state(context.context.list, vbo, D3D12_RESOURCE_STATE_COPY_DEST, read_state);
+                ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(context.list4, &blas_build, 0, NULL);
+                transition_resource_state(context.context.list, vbo, read_state, D3D12_RESOURCE_STATE_COPY_DEST);
+                ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, vbo, 0, vbo_b_upload, 0, sizeof(tri_b));
+                uav_barrier(context.context.list, blas);
+
+                ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, inst_buf, 0, inst_a_upload, 0, sizeof(inst_a_desc));
+                transition_resource_state(context.context.list, inst_buf, D3D12_RESOURCE_STATE_COPY_DEST, read_state);
+                ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(context.list4, &tlas_build, 0, NULL);
+                uav_barrier(context.context.list, tlas);
+                transition_resource_state(context.context.list, inst_buf, read_state, D3D12_RESOURCE_STATE_COPY_DEST);
+            }
+            else
+            {
+                ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, vbo, 0, vbo_a_upload, 0, sizeof(tri_a));
+                transition_resource_state(context.context.list, vbo, D3D12_RESOURCE_STATE_COPY_DEST, read_state);
+                ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(context.list4, &blas_build, 0, NULL);
+                uav_barrier(context.context.list, blas);
+                transition_resource_state(context.context.list, vbo, read_state, D3D12_RESOURCE_STATE_COPY_DEST);
+
+                ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, inst_buf, 0, inst_a_upload, 0, sizeof(inst_a_desc));
+                transition_resource_state(context.context.list, inst_buf, D3D12_RESOURCE_STATE_COPY_DEST, read_state);
+                ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(context.list4, &tlas_build, 0, NULL);
+                transition_resource_state(context.context.list, inst_buf, read_state, D3D12_RESOURCE_STATE_COPY_DEST);
+                ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, inst_buf, 0, inst_b_upload, 0, sizeof(inst_b_desc));
+                uav_barrier(context.context.list, tlas);
+            }
+
+            ID3D12GraphicsCommandList4_SetComputeRootSignature(context.list4, global_rs);
+            ID3D12GraphicsCommandList4_SetPipelineState1(context.list4, rtpso);
+            ID3D12GraphicsCommandList4_SetDescriptorHeaps(context.list4, 1, &heap);
+            ID3D12GraphicsCommandList4_SetComputeRootDescriptorTable(context.list4, 0, gpu_handle);
+            ID3D12GraphicsCommandList4_SetComputeRoot32BitConstant(context.list4, 1, 0, 0);
+            ID3D12GraphicsCommandList4_DispatchRays(context.list4, &dispatch);
+
+            transition_resource_state(context.context.list, ray_colors,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            get_buffer_readback_with_command_list(ray_colors, DXGI_FORMAT_UNKNOWN, &rb,
+                    context.context.queue, context.context.list);
+
+            r0x = get_readback_float(&rb, 0, 0);
+            r0y = get_readback_float(&rb, 1, 0);
+            r1x = get_readback_float(&rb, 2, 0);
+            r1y = get_readback_float(&rb, 3, 0);
+
+            ok(r0x == hit_color[0] && r0y == hit_color[1],
+                    "Ray 0 expected hit (%f, %f), got (%f, %f).\n",
+                    hit_color[0], hit_color[1], r0x, r0y);
+            ok(r1x == miss_color[0] && r1y == miss_color[1],
+                    "Ray 1 expected miss (%f, %f), got (%f, %f).\n",
+                    miss_color[0], miss_color[1], r1x, r1y);
+
+            release_resource_readback(&rb);
+            reset_command_list(context.context.list, context.context.allocator);
+            transition_resource_state(context.context.list, ray_colors,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+    }
+    vkd3d_test_set_context(NULL);
+
+    ID3D12Resource_Release(inst_buf);
+    ID3D12Resource_Release(inst_b_upload);
+    ID3D12Resource_Release(inst_a_upload);
+    ID3D12Resource_Release(scratch);
+    ID3D12Resource_Release(tlas);
+    ID3D12Resource_Release(blas);
+    ID3D12Resource_Release(vbo);
+    ID3D12Resource_Release(vbo_b_upload);
+    ID3D12Resource_Release(vbo_a_upload);
+    ID3D12Resource_Release(ray_colors);
+    ID3D12Resource_Release(ray_positions);
+    ID3D12Resource_Release(sbt);
+    ID3D12DescriptorHeap_Release(heap);
+    ID3D12StateObject_Release(rtpso);
+    ID3D12RootSignature_Release(local_rs);
+    ID3D12RootSignature_Release(global_rs);
+    destroy_raytracing_test_context(&context);
 }

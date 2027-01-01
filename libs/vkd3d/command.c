@@ -6820,9 +6820,9 @@ void d3d12_command_list_decay_tracked_state(struct d3d12_command_list *list)
     d3d12_command_list_end_current_render_pass(list, false);
 
     d3d12_command_list_end_transfer_batch(list, true);
+    d3d12_command_list_flush_rtas_batch(list);
     /* Deal with any lingering WAR hazard. */
     d3d12_command_list_begin_transfer(list);
-    d3d12_command_list_flush_rtas_batch(list);
     d3d12_command_list_flush_clears(list, NULL, NULL);
 
     /* If we have kept some DSV resources in optimal layout throughout the command buffer,
@@ -14031,6 +14031,11 @@ static bool d3d12_command_list_check_resource_barrier_trivial_copy_resource(
                 barrier->Transition.StateBefore != D3D12_RESOURCE_STATE_COMMON &&
                 (barrier->Transition.StateBefore & states) == barrier->Transition.StateBefore)
         {
+            if (list->rtas_batch.build_info_count &&
+                    d3d12_resource_is_buffer(preserve_resource) &&
+                    (barrier->Transition.StateBefore & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+                return false;
+
             vk_access_and_stage_flags_from_d3d12_resource_state(
                     list, preserve_resource, barrier->Transition.StateBefore,
                     list->vk_queue_flags, &write_after_read_stages, &dummy);
@@ -14160,8 +14165,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                 VKD3D_BREADCRUMB_TAG("Resource Transition");
 
                 /* Flush pending RTAS updates in case a scratch buffer or input resource gets transitioned */
-                if (d3d12_resource_is_buffer(preserve_resource) && (transition->StateBefore == D3D12_RESOURCE_STATE_UNORDERED_ACCESS ||
-                        transition->StateBefore == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+                if (d3d12_resource_is_buffer(preserve_resource) &&
+                        (transition->StateBefore & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)))
                 {
                     d3d12_command_list_flush_rtas_batch(list);
                     list->rtas_batch.pending_rtas_work = false;
@@ -21583,6 +21589,8 @@ static void d3d12_command_list_flush_rtas_batch(struct d3d12_command_list *list)
 
         VK_CALL(vkCmdBuildAccelerationStructuresKHR(list->cmd.vk_command_buffer,
                 rtas_batch->build_info_count, rtas_batch->build_infos, rtas_batch->range_ptrs));
+        list->transfer_batch.shader_resource_execution_stages_are_idle &=
+                ~VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
 
         VKD3D_BREADCRUMB_COMMAND(BUILD_RTAS);
     }
