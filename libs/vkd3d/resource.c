@@ -3447,6 +3447,14 @@ static HRESULT d3d12_resource_validate_initial_resource_state(D3D12_RESOURCE_STA
         return E_INVALIDARG;
     }
 
+    if (desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+            initial_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
+            !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+    {
+        WARN("Creating texture in unordered access state, but ALLOW_UNORDERED_ACCESS flag is not set.\n");
+        return E_INVALIDARG;
+    }
+
     return S_OK;
 }
 
