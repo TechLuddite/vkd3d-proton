@@ -155,6 +155,135 @@ void test_create_committed_resource(void)
     if (SUCCEEDED(hr))
         ID3D12Resource_Release(resource);
 
+    /* For textures in D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS is required. */
+    {
+        D3D12_RESOURCE_DESC uav_desc;
+        ID3D12Device10 *device10;
+
+        uav_desc = resource_desc;
+        uav_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        hr = ID3D12Device_CreateCommittedResource(device, &heap_properties, D3D12_HEAP_FLAG_NONE,
+                &uav_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                &IID_ID3D12Resource, (void **)&resource);
+        ok(hr == E_INVALIDARG, "Got unexpected hr %#x.\n", (int)hr);
+        if (SUCCEEDED(hr))
+            ID3D12Resource_Release(resource);
+
+        uav_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        hr = ID3D12Device_CreateCommittedResource(device, &heap_properties, D3D12_HEAP_FLAG_NONE,
+                &uav_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                &IID_ID3D12Resource, (void **)&resource);
+        ok(hr == E_INVALIDARG, "Got unexpected hr %#x.\n", (int)hr);
+        if (SUCCEEDED(hr))
+            ID3D12Resource_Release(resource);
+
+        uav_desc.Format = DXGI_FORMAT_D16_UNORM;
+        uav_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        hr = ID3D12Device_CreateCommittedResource(device, &heap_properties, D3D12_HEAP_FLAG_NONE,
+                &uav_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                &IID_ID3D12Resource, (void **)&resource);
+        ok(hr == E_INVALIDARG, "Got unexpected hr %#x.\n", (int)hr);
+        if (SUCCEEDED(hr))
+            ID3D12Resource_Release(resource);
+
+        uav_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        uav_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+        uav_desc.Height = 1;
+        uav_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        hr = ID3D12Device_CreateCommittedResource(device, &heap_properties, D3D12_HEAP_FLAG_NONE,
+                &uav_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                &IID_ID3D12Resource, (void **)&resource);
+        ok(hr == E_INVALIDARG, "Got unexpected hr %#x.\n", (int)hr);
+        if (SUCCEEDED(hr))
+            ID3D12Resource_Release(resource);
+
+        uav_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        uav_desc.Height = 32;
+        uav_desc.DepthOrArraySize = 4;
+        hr = ID3D12Device_CreateCommittedResource(device, &heap_properties, D3D12_HEAP_FLAG_NONE,
+                &uav_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                &IID_ID3D12Resource, (void **)&resource);
+        ok(hr == E_INVALIDARG, "Got unexpected hr %#x.\n", (int)hr);
+        if (SUCCEEDED(hr))
+            ID3D12Resource_Release(resource);
+
+        uav_desc = resource_desc;
+        uav_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        hr = ID3D12Device_CreateCommittedResource(device, &heap_properties, D3D12_HEAP_FLAG_NONE,
+                &uav_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                &IID_ID3D12Resource, (void **)&resource);
+        ok(hr == S_OK, "Failed to create UAV texture, hr %#x.\n", (int)hr);
+        if (SUCCEEDED(hr))
+            ID3D12Resource_Release(resource);
+
+        /* Buffers ignore InitialResourceState and are effectively created in COMMON,
+         * so UNORDERED_ACCESS without ALLOW_UNORDERED_ACCESS still succeeds on default heaps. */
+        memset(&uav_desc, 0, sizeof(uav_desc));
+        uav_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        uav_desc.Width = 65536;
+        uav_desc.Height = 1;
+        uav_desc.DepthOrArraySize = 1;
+        uav_desc.MipLevels = 1;
+        uav_desc.SampleDesc.Count = 1;
+        uav_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        hr = ID3D12Device_CreateCommittedResource(device, &heap_properties, D3D12_HEAP_FLAG_NONE,
+                &uav_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                &IID_ID3D12Resource, (void **)&resource);
+        ok(hr == S_OK, "Failed to create buffer with UNORDERED_ACCESS initial state, hr %#x.\n", (int)hr);
+        if (SUCCEEDED(hr))
+            ID3D12Resource_Release(resource);
+
+        if (SUCCEEDED(ID3D12Device_QueryInterface(device, &IID_ID3D12Device10, (void **)&device10)))
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS12 options12;
+
+            memset(&options12, 0, sizeof(options12));
+            if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS12,
+                    &options12, sizeof(options12))) && options12.EnhancedBarriersSupported)
+            {
+                static const D3D12_BARRIER_LAYOUT uav_layouts[] =
+                {
+                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                    D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+                    D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+                };
+                D3D12_RESOURCE_DESC1 uav_desc1;
+                unsigned int j;
+
+                memset(&uav_desc1, 0, sizeof(uav_desc1));
+                uav_desc1.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                uav_desc1.Width = 32;
+                uav_desc1.Height = 32;
+                uav_desc1.DepthOrArraySize = 1;
+                uav_desc1.MipLevels = 1;
+                uav_desc1.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                uav_desc1.SampleDesc.Count = 1;
+                uav_desc1.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+                for (j = 0; j < ARRAY_SIZE(uav_layouts); ++j)
+                {
+                    uav_desc1.Flags = D3D12_RESOURCE_FLAG_NONE;
+                    hr = ID3D12Device10_CreateCommittedResource3(device10, &heap_properties,
+                            D3D12_HEAP_FLAG_NONE, &uav_desc1, uav_layouts[j], NULL, NULL,
+                            0, NULL, &IID_ID3D12Resource, (void **)&resource);
+                    ok(hr == E_INVALIDARG, "Layout %u: Got unexpected hr %#x.\n", j, (int)hr);
+                    if (SUCCEEDED(hr))
+                        ID3D12Resource_Release(resource);
+
+                    uav_desc1.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    hr = ID3D12Device10_CreateCommittedResource3(device10, &heap_properties,
+                            D3D12_HEAP_FLAG_NONE, &uav_desc1, uav_layouts[j], NULL, NULL,
+                            0, NULL, &IID_ID3D12Resource, (void **)&resource);
+                    ok(hr == S_OK, "Layout %u: Failed to create UAV texture, hr %#x.\n", j, (int)hr);
+                    if (SUCCEEDED(hr))
+                        ID3D12Resource_Release(resource);
+                }
+            }
+
+            ID3D12Device10_Release(device10);
+        }
+    }
+
     /* A texture cannot be created on a UPLOAD heap. */
     heap_properties.Type = D3D12_HEAP_TYPE_UPLOAD;
     resource = (void *)(uintptr_t)0xdeadbeef;
@@ -907,7 +1036,122 @@ void test_create_placed_resource(void)
             &IID_ID3D12Resource, (void **)&resource);
     ok(hr == E_INVALIDARG, "Got unexpected hr %#x.\n", (int)hr);
 
+    /* Placed buffers ignore InitialResourceState like committed buffers. */
+    resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    resource_desc.Format = DXGI_FORMAT_UNKNOWN;
+    resource_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    resource_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    hr = ID3D12Device_CreatePlacedResource(device, heap, 0,
+            &resource_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+            &IID_ID3D12Resource, (void **)&resource);
+    ok(hr == S_OK, "Failed to create placed buffer with UNORDERED_ACCESS initial state, hr %#x.\n", (int)hr);
+    if (SUCCEEDED(hr))
+        ID3D12Resource_Release(resource);
+
     ID3D12Heap_Release(heap);
+
+    /* Placed textures in UNORDERED_ACCESS initial state require ALLOW_UNORDERED_ACCESS. */
+    {
+        ID3D12Device10 *device10;
+        D3D12_RESOURCE_DESC tex_desc;
+
+        memset(&tex_desc, 0, sizeof(tex_desc));
+        tex_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        tex_desc.Width = 256;
+        tex_desc.Height = 256;
+        tex_desc.DepthOrArraySize = 1;
+        tex_desc.MipLevels = 1;
+        tex_desc.SampleDesc.Count = 1;
+        tex_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+        heap_desc.SizeInBytes = 1 << 20;
+        memset(&heap_desc.Properties, 0, sizeof(heap_desc.Properties));
+        heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap_desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+        hr = ID3D12Device_CreateHeap(device, &heap_desc, &IID_ID3D12Heap, (void **)&heap);
+        ok(hr == S_OK, "Failed to create RT/DS heap, hr %#x.\n", (int)hr);
+
+        tex_desc.Format = DXGI_FORMAT_D16_UNORM;
+        tex_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        hr = ID3D12Device_CreatePlacedResource(device, heap, 0,
+                &tex_desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, NULL,
+                &IID_ID3D12Resource, (void **)&resource);
+        ok(hr == S_OK, "Failed to create placed DS texture, hr %#x.\n", (int)hr);
+        if (SUCCEEDED(hr))
+            ID3D12Resource_Release(resource);
+
+        hr = ID3D12Device_CreatePlacedResource(device, heap, 0,
+                &tex_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                &IID_ID3D12Resource, (void **)&resource);
+        ok(hr == E_INVALIDARG, "Got unexpected hr %#x.\n", (int)hr);
+        if (SUCCEEDED(hr))
+            ID3D12Resource_Release(resource);
+        ID3D12Heap_Release(heap);
+
+        heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+        hr = ID3D12Device_CreateHeap(device, &heap_desc, &IID_ID3D12Heap, (void **)&heap);
+        ok(hr == S_OK, "Failed to create non-RT/DS texture heap, hr %#x.\n", (int)hr);
+
+        tex_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        tex_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        hr = ID3D12Device_CreatePlacedResource(device, heap, 0,
+                &tex_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                &IID_ID3D12Resource, (void **)&resource);
+        ok(hr == E_INVALIDARG, "Got unexpected hr %#x.\n", (int)hr);
+        if (SUCCEEDED(hr))
+            ID3D12Resource_Release(resource);
+
+        tex_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        hr = ID3D12Device_CreatePlacedResource(device, heap, 0,
+                &tex_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                &IID_ID3D12Resource, (void **)&resource);
+        ok(hr == S_OK, "Failed to create placed UAV texture, hr %#x.\n", (int)hr);
+        if (SUCCEEDED(hr))
+            ID3D12Resource_Release(resource);
+
+        if (SUCCEEDED(ID3D12Device_QueryInterface(device, &IID_ID3D12Device10, (void **)&device10)))
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS12 options12;
+
+            memset(&options12, 0, sizeof(options12));
+            if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS12,
+                    &options12, sizeof(options12))) && options12.EnhancedBarriersSupported)
+            {
+                D3D12_RESOURCE_DESC1 tex_desc1;
+
+                memset(&tex_desc1, 0, sizeof(tex_desc1));
+                tex_desc1.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                tex_desc1.Width = 256;
+                tex_desc1.Height = 256;
+                tex_desc1.DepthOrArraySize = 1;
+                tex_desc1.MipLevels = 1;
+                tex_desc1.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                tex_desc1.SampleDesc.Count = 1;
+                tex_desc1.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                tex_desc1.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+                hr = ID3D12Device10_CreatePlacedResource2(device10, heap, 0, &tex_desc1,
+                        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, NULL, 0, NULL,
+                        &IID_ID3D12Resource, (void **)&resource);
+                ok(hr == E_INVALIDARG, "Got unexpected hr %#x.\n", (int)hr);
+                if (SUCCEEDED(hr))
+                    ID3D12Resource_Release(resource);
+
+                tex_desc1.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                hr = ID3D12Device10_CreatePlacedResource2(device10, heap, 0, &tex_desc1,
+                        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, NULL, 0, NULL,
+                        &IID_ID3D12Resource, (void **)&resource);
+                ok(hr == S_OK, "Failed to create placed UAV texture, hr %#x.\n", (int)hr);
+                if (SUCCEEDED(hr))
+                    ID3D12Resource_Release(resource);
+            }
+
+            ID3D12Device10_Release(device10);
+        }
+
+        ID3D12Heap_Release(heap);
+    }
 
     for (i = 0; i < ARRAY_SIZE(invalid_buffer_desc_tests); ++i)
     {
@@ -1065,6 +1309,23 @@ void test_create_reserved_resource(void)
     refcount = ID3D12Resource_Release(resource);
     ok(!refcount, "ID3D12Resource has %u references left.\n", refcount);
 
+    /* Reserved textures in UNORDERED_ACCESS initial state require ALLOW_UNORDERED_ACCESS. */
+    hr = ID3D12Device_CreateReservedResource(device,
+            &resource_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+            &IID_ID3D12Resource, (void **)&resource);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#x.\n", (int)hr);
+    if (SUCCEEDED(hr))
+        ID3D12Resource_Release(resource);
+
+    resource_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    hr = ID3D12Device_CreateReservedResource(device,
+            &resource_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+            &IID_ID3D12Resource, (void **)&resource);
+    ok(hr == S_OK, "Failed to create reserved UAV texture, hr %#x.\n", (int)hr);
+    if (SUCCEEDED(hr))
+        ID3D12Resource_Release(resource);
+    resource_desc.Flags = 0;
+
     resource_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     hr = ID3D12Device_CreateReservedResource(device,
             &resource_desc, D3D12_RESOURCE_STATE_COMMON, NULL,
@@ -1144,6 +1405,34 @@ void test_create_reserved_resource(void)
 
         if (SUCCEEDED(hr))
             ID3D12Resource_Release(resource);
+
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS12 options12;
+
+            memset(&options12, 0, sizeof(options12));
+            if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS12,
+                    &options12, sizeof(options12))) && options12.EnhancedBarriersSupported)
+            {
+                resource_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                resource_desc.Width = 64;
+                resource_desc.Height = 64;
+                resource_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                hr = ID3D12Device10_CreateReservedResource2(device10,
+                        &resource_desc, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, NULL, NULL,
+                        0, NULL, &IID_ID3D12Resource, (void **)&resource);
+                ok(hr == E_INVALIDARG, "Got unexpected hr %#x.\n", (int)hr);
+                if (SUCCEEDED(hr))
+                    ID3D12Resource_Release(resource);
+
+                resource_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                hr = ID3D12Device10_CreateReservedResource2(device10,
+                        &resource_desc, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, NULL, NULL,
+                        0, NULL, &IID_ID3D12Resource, (void **)&resource);
+                ok(hr == S_OK, "Failed to create reserved UAV texture, hr %#x.\n", (int)hr);
+                if (SUCCEEDED(hr))
+                    ID3D12Resource_Release(resource);
+            }
+        }
 
         ID3D12Device10_Release(device10);
     }
