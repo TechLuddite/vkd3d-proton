@@ -2868,6 +2868,7 @@ static struct vkd3d_shader_transform_feedback_info *vkd3d_shader_transform_feedb
 
     xfb_info->buffer_stride_count = so_desc->NumStrides;
     xfb_info->element_count = so_desc->NumEntries;
+    xfb_info->rasterized_stream = so_desc->RasterizedStream;
 
     return xfb_info;
 

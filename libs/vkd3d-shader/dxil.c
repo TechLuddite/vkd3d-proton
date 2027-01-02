@@ -436,8 +436,10 @@ static dxil_spv_bool dxil_output_remap(void *userdata, const dxil_spv_d3d_stream
     {
         const struct vkd3d_shader_transform_feedback_element *e = &xfb_info->elements[i];
 
-        /* TODO: Stream index matching? */
-        if (!ascii_strcasecmp(e->semantic_name, d3d_output->semantic) && e->semantic_index == d3d_output->semantic_index)
+        if (e->stream_index == d3d_output->stream_index &&
+                e->semantic_name &&
+                !ascii_strcasecmp(e->semantic_name, d3d_output->semantic) &&
+                e->semantic_index == d3d_output->semantic_index)
         {
             xfb_element = e;
             break;
@@ -1507,6 +1509,20 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
                 DXIL_SPV_META_DESCRIPTOR_KIND_READONLY_SSBO,
                 VKD3D_SHADER_GLOBAL_HEAP_VIRTUAL_DESCRIPTOR_SET,
                 VKD3D_SHADER_RAW_VIEW_GLOBAL_HEAP_BINDING);
+        }
+    }
+
+    if (shader_interface_info->xfb_info && shader_interface_info->stage == VK_SHADER_STAGE_GEOMETRY_BIT)
+    {
+        const dxil_spv_option_rasterized_stream rasterized_stream = {
+            { DXIL_SPV_OPTION_RASTERIZED_STREAM },
+            shader_interface_info->xfb_info->rasterized_stream,
+        };
+
+        if (dxil_spv_converter_add_option(converter, &rasterized_stream.base) != DXIL_SPV_SUCCESS)
+        {
+            ERR("dxil-spirv does not support RASTERIZED_STREAM.\n");
+            return VKD3D_ERROR_NOT_IMPLEMENTED;
         }
     }
 
